@@ -97,7 +97,7 @@ networkPolicy:
     enabled: true
     recorderUrl: "https://traffic-recorder.corp.svc:9443/v1/records"
     recordBodies: true
-    maxBodyBytes: 1048576
+    maxBodyBytes: 16384
     interceptPorts: [80, 443, 8080, 8443]
     nonHttpPolicy: passthrough
   headerOps:
@@ -222,7 +222,7 @@ Validation performed at admission (gateway `createSandboxReq` and controller `Po
 - `trafficAudit.enabled=true` requires `recorderUrl` with an `https` scheme.
 - `interceptPorts` defaults to `[80, 443]`; values must be in `1..65535`; `443` cannot be removed while audit is enabled.
 - `recordBodies` defaults to `true`. Bodies are captured up to `maxBodyBytes`, then streamed without further capture and flagged `truncated: true`.
-- `maxBodyBytes` is the per-body capture cap (request and response are each capped independently, so one record can reach roughly twice the value). Defaults to `1048576` (1 MiB) via `DefaultAuditMaxBodyBytes`; values above `8388608` (8 MiB, `MaxAuditMaxBodyBytes`) are clamped. Capture stops at the cap and the record is flagged `truncated`; the body still flows to its destination unmodified. The cap protects the emitter queue, not content visibility — raise it when full bodies are required.
+- `maxBodyBytes` is the per-body capture cap (request and response are each capped independently, so one record can reach roughly twice the value). Defaults to `16384` (16 KiB) via `DefaultAuditMaxBodyBytes`; values above `8388608` (8 MiB, `MaxAuditMaxBodyBytes`) are clamped. Capture stops at the cap and the record is flagged `truncated`; the body still flows to its destination unmodified. The cap protects the emitter queue, not content visibility — raise it when full bodies are required.
 - `nonHttpPolicy` defaults to `passthrough`; rejects any other value than `passthrough` or `block`.
 - `redactHeaders` defaults to empty (no redaction). Header names are case-insensitive; a listed header's value is replaced with `[REDACTED]` before emission.
 - `headerOps[].action` must be one of the four constants; `replace` requires `matchRegex` that compiles; `value` length is capped at 8 KB; `value` must not contain `cpodref_` or `cbxref_`.
@@ -554,7 +554,7 @@ Alert on `queue_drops > 0` for 5m and on `emit_errors` rate above zero for 10m.
 
 - One goroutine per in-flight MITM connection, same as today. Audit adds one emitter goroutine and a 1024-slot queue per sidecar.
 - Leaf cert cache is LRU-capped per host; full MITM increases cache pressure linearly with distinct hosts, bounded by the cap.
-- Record size is bounded by `maxBodyBytes` and header count. With default `maxBodyBytes=1 MiB` a record can reach roughly 2 MiB (request + response bodies); operators needing smaller records lower the cap rather than disabling capture.
+- Record size is bounded by `maxBodyBytes` and header count. With default `maxBodyBytes=16 KiB` a record can reach roughly 32 KiB (request + response bodies); operators needing smaller records lower the cap rather than disabling capture.
 
 ### Troubleshooting
 

@@ -232,8 +232,8 @@ type SecretRefBinding struct {
 // Audit body capture limits. MaxBodyBytes is per body (request and response each),
 // not per record; a single record can therefore reach roughly twice the cap.
 const (
-	// DefaultAuditMaxBodyBytes is the per-body capture cap when maxBodyBytes is unset (1 MiB).
-	DefaultAuditMaxBodyBytes int64 = 1 << 20
+	// DefaultAuditMaxBodyBytes is the per-body capture cap when maxBodyBytes is unset (16 KiB).
+	DefaultAuditMaxBodyBytes int64 = 16 << 10
 	// MaxAuditMaxBodyBytes is the highest per-body cap admission accepts (8 MiB).
 	MaxAuditMaxBodyBytes int64 = 8 << 20
 )

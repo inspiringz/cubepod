@@ -57,7 +57,7 @@ export interface TrafficAuditConfig {
   recorderUrl?: string;
   /** Record request/response bodies. Default true. */
   recordBodies?: boolean;
-  /** Max bytes captured per body (0..8388608). Default 1048576. */
+  /** Max bytes captured per body (0..8388608). Default 16384. */
   maxBodyBytes?: number;
   /** Extra TCP ports transparently intercepted as HTTPS. Default [80, 443]. */
   interceptPorts?: number[];
