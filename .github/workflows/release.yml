@@ -1,56 +1,69 @@
 name: Release
 
+# Fork release pipeline: everything this produces lives on GitHub.
+#
+#   binaries  -> GitHub Release assets (linux/amd64 tarball + SHA256SUMS)
+#   images    -> ghcr.io/<owner>/cubepod-*:<tag>            (linux/amd64 + arm64)
+#               podd, controller, gateway, egress, sandbox, desktop.
+#               sandbox-base (Python science stack) and volume-nfs (E2B volumes,
+#               CEP-0031) are not published by this fork: neither is used by the
+#               k3s + Kata + LVM profile. CI still builds both on every push.
+#   chart     -> oci://ghcr.io/<owner>/charts/cubepod:<version>
+#   manifest  -> GitHub Release asset (image digest manifest)
+#
+# SDKs are packaged into the release tarball but NOT published to PyPI/npm.
+# Version numbers are injected into the working tree by scripts/fork-version.sh
+# right after checkout (nothing is committed back), so a tag of the form
+# v<upstream>-fork.<n> drives every artifact without a version-bump commit.
+#
+# SemVer: 0.8.1-fork.3 < 0.8.1 < 0.8.2-fork.1. Fork prereleases sort below the
+# upstream release they are based on, so Helm sees the next upstream release
+# (or the next fork build) as an upgrade after a rebase.
+
 on:
   push:
     tags:
-      - 'v*'
-  release:
-    types: [published]
+      - 'v*-fork.*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing Git tag (e.g. v0.4.1) to re-run release for'
+        description: 'Existing fork tag (e.g. v0.8.1-fork.3) to re-run the release for'
         required: true
         type: string
 
 concurrency:
-  group: release-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
-
-env:
-  RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag || github.ref_name }}
 
 permissions:
   contents: write
   packages: write
 
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  IMAGE_OWNER: ${{ github.repository_owner }}
+
 jobs:
   release-binaries:
     name: Validate, Build & Publish Release Binaries
     runs-on: ubuntu-latest
+    outputs:
+      chart_version: ${{ steps.versions.outputs.chart_version }}
     steps:
-      - name: Checkout code
+      - name: Checkout tag
         uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
-      - name: Validate release tag and version consistency
+      - name: Validate fork tag and inject version
+        id: versions
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          ./scripts/check-version-consistency.sh "$RELEASE_TAG"
-
-      - name: Prepare release notes from changelog
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          python3 scripts/release-notes.py "$RELEASE_TAG" > release-notes.md
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-            -f tag_name="$RELEASE_TAG" --jq .body > generated-release-notes.md
-          printf '\n---\n\n## Pull requests and contributors\n\n' >> release-notes.md
-          cat generated-release-notes.md >> release-notes.md
+          chart_version="$(scripts/fork-version.sh print "$RELEASE_TAG")"
+          scripts/fork-version.sh apply "$RELEASE_TAG" "$IMAGE_OWNER"
+          echo "chart_version=${chart_version}" >> "$GITHUB_OUTPUT"
+          echo "release: $RELEASE_TAG  chart: $chart_version  images: ghcr.io/$IMAGE_OWNER/cubepod-*:$RELEASE_TAG"
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -76,7 +89,6 @@ jobs:
           ls -la bin/
 
       - name: Package release assets
-        id: package
         run: |
           TAG_NAME="${RELEASE_TAG}"
           ARCH="linux-amd64"
@@ -89,177 +101,27 @@ jobs:
             fi
           done
 
-          # Create a unified tarball
+          # Unified tarball (binaries + SDKs, nothing is published to external registries)
+          python -m pip install --upgrade pip build
+          python -m build sdks/python --outdir "${DIST_DIR}/sdks"
+          npm pack ./sdks/typescript --pack-destination "${DIST_DIR}/sdks"
           tar -czf "${DIST_DIR}/cubepod-${TAG_NAME}-${ARCH}.tar.gz" -C bin .
+          tar -czf "${DIST_DIR}/cubepod-${TAG_NAME}-sdks.tar.gz" -C "${DIST_DIR}/sdks" .
 
-          # Build Python SDK wheel & sdist
-          python -m pip install --upgrade pip build
-          python -m build sdks/python --outdir "${DIST_DIR}"
+          cd "${DIST_DIR}"
+          # Checksum everything except the checksum file itself.
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
 
-          # Pack TypeScript SDK tarball
-          npm pack ./sdks/typescript --pack-destination "${DIST_DIR}"
-
-          # Generate SHA256 checksums
-          cd ${DIST_DIR}
-          sha256sum * > SHA256SUMS
-          cd ..
-
-      - name: Create or update GitHub Release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TAG_NAME="${RELEASE_TAG}"
-          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            gh release edit "${TAG_NAME}" \
-              --title "CubePod ${TAG_NAME}" \
-              --notes-file release-notes.md
-            gh release upload "${TAG_NAME}" dist/* --clobber
-          else
-            gh release create "${TAG_NAME}" dist/* \
-              --verify-tag \
-              --title "CubePod ${TAG_NAME}" \
-              --notes-file release-notes.md
-          fi
-
-  build-python-sdk:
-    name: Build Python SDK (sdist & wheel)
-    needs: [release-binaries]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Build Python SDK distributions
-        run: |
-          python -m pip install --upgrade pip build
-          python -m build sdks/python --outdir python-dist
-
-      - name: Upload Python SDK artifacts
+      - name: Upload binaries artifact
         uses: actions/upload-artifact@v4
         with:
-          name: python-dist
-          path: python-dist/
-          if-no-files-found: error
-
-  publish-testpypi:
-    name: Publish Python SDK to TestPyPI
-    needs: [build-python-sdk]
-    runs-on: ubuntu-latest
-    environment: testpypi
-    permissions:
-      id-token: write
-    steps:
-      - name: Download Python SDK artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: python-dist
-          path: dist/
-
-      - name: Publish to TestPyPI via OIDC Trusted Publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-
-  publish-pypi:
-    name: Publish Python SDK to PyPI
-    needs: [publish-testpypi]
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - name: Download Python SDK artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: python-dist
-          path: dist/
-
-      - name: Publish to PyPI via OIDC Trusted Publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          skip-existing: true
-
-  publish-npm:
-    name: Publish TypeScript SDK to npm
-    needs: [release-binaries]
-    runs-on: ubuntu-latest
-    environment: npm
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Update npm for OIDC Trusted Publishing
-        run: npm install -g npm@latest
-
-      - name: Run TypeScript SDK unit tests
-        working-directory: sdks/typescript
-        run: npm test
-
-      - name: Publish to npm (OIDC Trusted Publishing or NPM_TOKEN bootstrap)
-        working-directory: sdks/typescript
-        env:
-          NPM_Bootstrap_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VER=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VER}" version >/dev/null 2>&1; then
-            echo "${PKG_NAME}@${PKG_VER} already exists on npm, skipping."
-            exit 0
-          fi
-          if [ -n "${NPM_Bootstrap_TOKEN:-}" ]; then
-            npm config set //registry.npmjs.org/:_authToken "${NPM_Bootstrap_TOKEN}"
-          fi
-          npm publish --provenance --access public
-
-  publish-helm:
-    name: Package & Push Helm Chart to GHCR OCI
-    needs: [release-binaries]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Set up Helm
-        uses: azure/setup-helm@v4
-
-      - name: Lint and package Helm chart
-        run: |
-          set -euo pipefail
-          helm lint deploy/helm/cubepod
-          helm package deploy/helm/cubepod --destination dist
-
-      - name: Push Helm chart to GHCR OCI
-        run: |
-          set -euo pipefail
-          helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
-          helm push dist/cubepod-*.tgz "oci://ghcr.io/${{ github.repository_owner }}/charts"
+          name: release-binaries
+          path: dist
+          retention-days: 5
 
   publish-images:
-    name: Build & Push GHCR Images
+    name: Build & push GHCR images
     runs-on: ubuntu-latest
     needs: [release-binaries]
     strategy:
@@ -268,33 +130,24 @@ jobs:
         include:
           - image: cubepod-podd
             dockerfile: images/podd/Dockerfile
-            context: .
           - image: cubepod-controller
             dockerfile: images/controller/Dockerfile
-            context: .
           - image: cubepod-gateway
             dockerfile: images/gateway/Dockerfile
-            context: .
           - image: cubepod-egress
             dockerfile: images/egress/Dockerfile
-            context: .
-          - image: cubepod-volume-nfs
-            dockerfile: images/volume-nfs/Dockerfile
-            context: .
-          - image: cubepod-sandbox-base
-            dockerfile: images/sandbox-base/Dockerfile
-            context: .
           - image: cubepod-sandbox
             dockerfile: images/sandbox/Dockerfile
-            context: .
           - image: cubepod-desktop
             dockerfile: images/desktop/Dockerfile
-            context: .
     steps:
-      - name: Checkout code
+      - name: Checkout tag
         uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
+
+      - name: Inject fork version into working tree
+        run: scripts/fork-version.sh apply "$RELEASE_TAG" "$IMAGE_OWNER"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -302,72 +155,168 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GitHub Container Registry
+      - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata (tags, labels)
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
-          tags: |
-            type=raw,value=${{ env.RELEASE_TAG }}
-            type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }}
-            type=raw,value=latest
-
-      - name: Build and push image
+      - name: Build and push ${{ matrix.image }}
         uses: docker/build-push-action@v6
         with:
-          context: ${{ matrix.context }}
+          context: .
           file: ${{ matrix.dockerfile }}
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ghcr.io/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:${{ env.RELEASE_TAG }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.RELEASE_TAG }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
-  publish-manifest:
-    name: Publish Release Image Digest Manifest
-    needs: [release-binaries, publish-images]
+  make-packages-public:
+    name: Ensure GHCR packages are public
     runs-on: ubuntu-latest
+    needs: [publish-images]
+    # Fork builds are meant to be installable without a docker login. GHCR
+    # packages start private. Best effort: try the REST API, and when the
+    # GITHUB_TOKEN lacks the scope to flip a user-owned package, print the
+    # manual link instead of failing the release.
+    if: always() && needs.publish-images.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [podd, controller, gateway, egress, sandbox, desktop]
     steps:
-      - name: Checkout code
+      - name: Set package visibility to public (best effort)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -u
+          pkg="cubepod-${{ matrix.image }}"
+          owner="${IMAGE_OWNER}"
+          base="https://github.com"
+          # Try user-scoped first (fork owner is a user), then org-scoped.
+          for scope in "users/${owner}" "orgs/${owner}"; do
+            if gh api "/${scope}/packages/container/${pkg}" --jq .visibility >/tmp/vis 2>/dev/null; then
+              vis=$(cat /tmp/vis)
+              if [[ "$vis" == "public" ]]; then echo "${pkg}: already public"; exit 0; fi
+              if gh api -X PATCH "/${scope}/packages/container/${pkg}" -F visibility=public >/dev/null 2>&1; then
+                echo "${pkg}: ${vis} -> public"; exit 0
+              fi
+              echo "${pkg}: API PATCH refused (token scope); set it manually:"
+              echo "  ${base}/users/${owner}/packages/container/${pkg}/settings"
+              exit 0
+            fi
+          done
+          echo "${pkg}: not indexed yet (first push); if private, set manually:"
+          echo "  ${base}/users/${owner}/packages/container/${pkg}/settings"
+
+  publish-helm:
+    name: Package & push Helm chart
+    runs-on: ubuntu-latest
+    needs: [release-binaries]
+    steps:
+      - name: Checkout tag
         uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Inject fork version into working tree
+        run: scripts/fork-version.sh apply "$RELEASE_TAG" "$IMAGE_OWNER"
 
-      - name: Log in to GitHub Container Registry
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint, template and package
+        run: |
+          set -euo pipefail
+          helm lint deploy/helm/cubepod
+          helm template cubepod-ci deploy/helm/cubepod > /dev/null
+          helm package deploy/helm/cubepod --destination dist
+
+      - name: Push chart to GHCR OCI
+        run: |
+          set -euo pipefail
+          helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
+          helm push dist/cubepod-*.tgz "oci://ghcr.io/${IMAGE_OWNER}/charts"
+
+      - name: Upload chart artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-chart
+          path: dist/*.tgz
+          retention-days: 5
+
+  publish-manifest:
+    name: Publish release image digest manifest
+    runs-on: ubuntu-latest
+    needs: [release-binaries, publish-images]
+    steps:
+      - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate and attach release manifest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IMAGE_OWNER: ${{ github.repository_owner }}
+      - name: Generate image digest manifest
         run: |
           set -euo pipefail
-          source_commit=$(git rev-parse HEAD)
           manifest="release-manifest-${RELEASE_TAG}.yaml"
-          printf 'release: %s\nsource_commit: %s\nimages:\n' "$RELEASE_TAG" "$source_commit" > "$manifest"
-
-          for target in podd controller gateway egress volume-nfs sandbox sandbox-base desktop; do
+          printf 'release: %s\nrepository: %s\nimages:\n' "$RELEASE_TAG" "$GITHUB_REPOSITORY" > "$manifest"
+          for target in podd controller gateway egress sandbox desktop; do
             ref="ghcr.io/${IMAGE_OWNER}/cubepod-${target}:${RELEASE_TAG}"
             digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
             [[ "$digest" == sha256:* ]]
             printf '  %s: ghcr.io/%s/cubepod-%s@%s\n' "$target" "$IMAGE_OWNER" "$target" "$digest" >> "$manifest"
           done
-
           cat "$manifest"
-          gh release upload "$RELEASE_TAG" "$manifest" --clobber
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest
+          path: release-manifest-*.yaml
+          retention-days: 5
+
+  github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [release-binaries, publish-images, publish-helm, publish-manifest, make-packages-public]
+    if: always() && needs.release-binaries.result == 'success' && needs.publish-images.result == 'success' && needs.publish-helm.result == 'success'
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_VERSION: ${{ needs.release-binaries.outputs.chart_version }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          NOTES="dist/RELEASE_NOTES.md"
+          {
+            echo "CubePod fork release \`${RELEASE_TAG}\`"
+            echo
+            echo "Images: \`ghcr.io/${IMAGE_OWNER}/cubepod-*:${RELEASE_TAG}\`"
+            echo "Chart:  \`oci://ghcr.io/${IMAGE_OWNER}/charts/cubepod:${CHART_VERSION}\`"
+            echo
+            echo '```'
+            cat dist/release-manifest-*.yaml || true
+            echo '```'
+          } > "$NOTES"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" --title "CubePod ${RELEASE_TAG}" --notes-file "$NOTES" --prerelease
+            gh release upload "${RELEASE_TAG}" dist/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" dist/* --verify-tag --prerelease \
+              --title "CubePod ${RELEASE_TAG}" --notes-file "$NOTES"
+          fi
