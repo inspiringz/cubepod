@@ -137,8 +137,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-binaries
+          # Upload the contents of dist (not the directory): download-artifact
+          # with merge-multiple flattens them next to the chart and manifest.
           path: |
-            dist
+            dist/*
             CHANGES.md
           retention-days: 5
 
