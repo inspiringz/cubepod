@@ -9,6 +9,9 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - run: |
-          gh api "/users/${{ github.repository_owner }}/packages?package_type=container" --jq '.[] | "\(.name) \(.namespace) \(.version_count)"'
-          echo "--- charts/cubepod versions:"
-          gh api "/users/${{ github.repository_owner }}/packages/container/charts%2Fcubepod/versions" --jq '.[] | "\(.id) \(.metadata.container.tags)"' || echo "API failed"
+          for p in "charts%2Fcubepod" "cubepod%2Fcharts" "charts/cubepod" "cubepod-egress"; do
+            echo "=== $p"
+            gh api "/users/${{ github.repository_owner }}/packages/container/${p}/versions" --jq '.[] | "\(.id) \(.name) \(.metadata.container.tags)"' 2>&1 | head -5
+          done
+          echo "=== org-style"
+          gh api "/orgs/${{ github.repository_owner }}/packages/container/charts%2Fcubepod/versions" --jq '.[] | "\(.id) \(.name)"' 2>&1 | head -3
