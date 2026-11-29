@@ -38,6 +38,42 @@ func TestDefaultVolumeSizesApplyToSeedAndTemplateDefaults(t *testing.T) {
 	}
 }
 
+func TestSeededTemplatesDefaultToAllowWhenEgressEnabled(t *testing.T) {
+	r := NewReconciler(
+		WithDefaultEgressEnabled(true),
+		WithDefaultEgressImage("ghcr.io/example/cubepod-egress:test"),
+	)
+	if err := r.EnsureSeededTemplates(context.Background()); err != nil {
+		t.Fatalf("EnsureSeededTemplates: %v", err)
+	}
+	tpl, ok := r.GetTemplate("ubuntu-24-04")
+	if !ok {
+		t.Fatal("seeded template ubuntu-24-04 not registered")
+	}
+	if tpl.NetworkPolicy == nil || tpl.NetworkPolicy.DefaultAction != v1alpha1.NetworkDefaultAllow {
+		t.Fatalf("seeded template networkPolicy = %+v, want defaultAction Allow", tpl.NetworkPolicy)
+	}
+
+	fallback := r.defaultTemplate("does-not-exist")
+	if fallback.NetworkPolicy == nil || fallback.NetworkPolicy.DefaultAction != v1alpha1.NetworkDefaultAllow {
+		t.Fatalf("default template networkPolicy = %+v, want defaultAction Allow", fallback.NetworkPolicy)
+	}
+}
+
+func TestSeededTemplatesKeepEgressOffWhenDisabled(t *testing.T) {
+	r := NewReconciler(WithDefaultEgressEnabled(false))
+	if err := r.EnsureSeededTemplates(context.Background()); err != nil {
+		t.Fatalf("EnsureSeededTemplates: %v", err)
+	}
+	tpl, ok := r.GetTemplate("ubuntu-24-04")
+	if !ok {
+		t.Fatal("seeded template ubuntu-24-04 not registered")
+	}
+	if tpl.NetworkPolicy != nil {
+		t.Fatalf("seeded template networkPolicy = %+v, want nil when egress is disabled", tpl.NetworkPolicy)
+	}
+}
+
 func TestDefaultVolumeSizesDoNotOverrideExplicitTemplateSizes(t *testing.T) {
 	r := NewReconciler(WithDefaultVolumeSizes("3Gi", "5Gi"))
 	tpl := &v1alpha1.PodTemplateSpec{

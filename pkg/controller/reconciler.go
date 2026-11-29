@@ -1046,12 +1046,14 @@ func (r *Reconciler) defaultTemplate(templateID string) v1alpha1.PodTemplateSpec
 	}
 
 	var egressCfg v1alpha1.EgressConfig
+	var netPolicy *v1alpha1.NetworkPolicySpec
 	if r.defaultEgressEnabled {
 		egressCfg = v1alpha1.EgressConfig{
 			Enabled:     true,
 			Image:       r.defaultEgressImage,
 			ExchangeURL: r.defaultEgressExchangeURL,
 		}
+		netPolicy = &v1alpha1.NetworkPolicySpec{DefaultAction: v1alpha1.NetworkDefaultAllow}
 	}
 
 	return v1alpha1.PodTemplateSpec{
@@ -1059,6 +1061,7 @@ func (r *Reconciler) defaultTemplate(templateID string) v1alpha1.PodTemplateSpec
 		Image:            img,
 		PoddImage:        poddImg,
 		Egress:           egressCfg,
+		NetworkPolicy:    netPolicy,
 		Resources: v1alpha1.ResourceRequirements{
 			CPURequest:    "1",
 			CPULimit:      "2",

@@ -112,7 +112,7 @@ kubectl -n "$WL" logs "$POD" -c egress 2>/dev/null | grep -q 'mitmEnabled=true' 
 # 5. Data plane from inside the sandbox ---------------------------------------------
 echo "== Data plane =="
 EXEC=(kubectl -n "$WL" exec "$POD" -c sandbox -- bash -c)
-DNS_T="$( { "${EXEC[@]}" "time (getent ahostsv4 ${HOST} >/dev/null)" ; } 2>&1 | awk '/real/{print $2}')"
+DNS_T="$( { "${EXEC[@]}" "time (getent ahostsv4 ${HOST} >/dev/null)" || true ; } 2>&1 | awk '/real/{print $2}' || true)"
 if "${EXEC[@]}" "getent ahostsv4 ${HOST}" 2>/dev/null | grep -q STREAM; then pass "DNS ${HOST} resolved (${DNS_T})"; else fail "DNS resolution for ${HOST} failed (egress DNS / CoreDNS)"; fi
 
 HTTP_CODE="$("${EXEC[@]}" "curl -s -m 15 -o /dev/null -w '%{http_code}' http://${HOST}/get" 2>/dev/null || echo 000)"

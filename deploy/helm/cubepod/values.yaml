@@ -113,6 +113,10 @@ controller:
       memory: "512Mi"
 
 egress:
+  # Injects the zero-trust egress sidecar into sandbox Pods. Seeded and
+  # fallback PodTemplates get networkPolicy.defaultAction=Allow with it, so a
+  # fresh install's sandboxes can reach the internet; set Deny (or per-host
+  # rules) on the template to lock down.
   enabled: true
   transparent: true
   image:

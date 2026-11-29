@@ -35,7 +35,7 @@ EXTRA_VALUES="${CUBEPOD_EXTRA_VALUES:-}"
 if [[ "$SOURCE" == "registry" ]]; then
   [[ "$TAG" == "dev" ]] && TAG="v0.8.1-fork.1"
   echo "Using public images ${IMAGE_REGISTRY}/${IMAGE_OWNER}/cubepod-*:${TAG}"
-  VALUES=()   # values.yaml pins cubepod-local; start from chart defaults instead
+  HELM_VALUES=()   # values.yaml pins cubepod-local; start from chart defaults instead
 elif [[ "$SOURCE" == "local" ]]; then
   if [[ "${CUBEPOD_SKIP_BUILD:-0}" != "1" ]]; then
     echo "Building images (${TAG})"
@@ -60,12 +60,11 @@ else
   helm package "${REPO}/deploy/helm/cubepod" --destination "$(dirname "$CHART")" >/dev/null
 fi
 
-# cubepod-workloads is managed by the chart, but Helm's three-way merge does not
-# recreate it if someone deleted it outside of a release. Make sure it exists.
-kubectl get ns cubepod-workloads >/dev/null 2>&1 || kubectl create ns cubepod-workloads >/dev/null
-
-[[ "$SOURCE" == "local" ]] && VALUES=("${HERE}/values.yaml") || VALUES=()
-[[ -n "$EXTRA_VALUES" ]] && VALUES+=(-f "$EXTRA_VALUES")
+# The north profile (runtime class, storage class, NodePort, warm pool, feature
+# gates) applies in both modes; the image block below re-points it at the
+# chosen source.
+HELM_VALUES=(-f "${HERE}/values.yaml")
+if [[ -n "$EXTRA_VALUES" ]]; then HELM_VALUES+=(-f "$EXTRA_VALUES"); fi
 
 # Image overrides. local: values.yaml pins every image to tag "dev", re-tag when
 # CUBEPOD_IMAGE_TAG differs. registry: chart defaults already point at
@@ -86,7 +85,7 @@ runtime:
   poddInjectorImage: "${IMAGE_REGISTRY}/${IMAGE_OWNER}/cubepod-podd:${TAG}"
   defaultSandboxImage: "${IMAGE_REGISTRY}/${IMAGE_OWNER}/cubepod-sandbox:${TAG}"
 YAML
-  VALUES+=(-f "$TAG_OVERRIDE")
+  HELM_VALUES+=(-f "$TAG_OVERRIDE")
 elif [[ "$TAG" != "dev" ]]; then
   TAG_OVERRIDE="$(mktemp)"
   cat > "$TAG_OVERRIDE" <<YAML
@@ -100,18 +99,18 @@ runtime:
   poddInjectorImage: "cubepod-local/podd:${TAG}"
   defaultSandboxImage: "cubepod-local/sandbox:${TAG}"
 YAML
-  VALUES+=(-f "$TAG_OVERRIDE")
+  HELM_VALUES+=(-f "$TAG_OVERRIDE")
 fi
 
 echo "Installing CubePod release ${RELEASE} (${SOURCE} images, tag ${TAG})"
 if [[ -n "$CHART_VERSION" ]]; then
   helm upgrade --install "${RELEASE}" "$CHART" --version "$CHART_VERSION" \
     --namespace "${NS}" --create-namespace \
-    -f "${VALUES[@]}" --wait --timeout 5m
+    ${HELM_VALUES[@]+"${HELM_VALUES[@]}"} --wait --timeout 5m
 else
   helm upgrade --install "${RELEASE}" "$CHART" \
     --namespace "${NS}" --create-namespace \
-    -f "${VALUES[@]}" --wait --timeout 5m
+    ${HELM_VALUES[@]+"${HELM_VALUES[@]}"} --wait --timeout 5m
 fi
 if [[ -n "${TAG_OVERRIDE:-}" ]]; then rm -f "$TAG_OVERRIDE"; fi
 

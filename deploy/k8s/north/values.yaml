@@ -1,8 +1,11 @@
 # CubePod "north" profile: single-node k3s + Kata Containers 4.4 (kata-deploy) +
 # OpenEBS LVM-LocalPV on a dedicated volume group. Chart defaults
-# (3Gi rootfs + 5Gi workspace, one warm replica) fit five sandboxes per VG. Images are built locally and loaded
-# into the node's containerd store (pullPolicy: Never); ghcr release images do
-# not contain the CEP-0032 egress work.
+# (3Gi rootfs + 5Gi workspace) fit five sandboxes per 40Gi VG.
+#
+# The image block below is the local-build source (images built on this
+# workstation, loaded into containerd, pullPolicy: Never). 04-install-cubepod.sh
+# re-points it at the fork's GHCR release images in registry mode
+# (CUBEPOD_IMAGE_SOURCE=registry); everything else here applies in both modes.
 global:
   imageRegistry: "docker.io"
   repository: "cubepod-local"

@@ -575,6 +575,13 @@ Alert on `queue_drops > 0` for 5m and on `emit_errors` rate above zero for 10m.
   loopback-bound UDP listener, host search-domain pruning) and a bounded retry for
   `EnsureSeededTemplates` so a freshly installed cluster whose CRD storage is still
   initializing does not silently end up without the default templates.
+- 2026-11-30: Installed from the fork's published OCI chart + GHCR images on the
+  same test bed. Fixed: seeded/fallback templates now carry
+  `networkPolicy.defaultAction=Allow` when the egress sidecar is enabled (an
+  empty policy denies every host, so a fresh install's sandboxes could not
+  resolve DNS); the published chart's split-form image defaults pointed at the
+  upstream owner; `04-install-cubepod.sh` now installs the OCI chart in registry
+  mode and no longer pre-creates the workload Namespace (Helm refuses to adopt it).
 
 ---
 

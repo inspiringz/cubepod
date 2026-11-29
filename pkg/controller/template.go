@@ -463,12 +463,18 @@ func (r *Reconciler) EnsureSeededTemplates(ctx context.Context) error {
 			continue
 		}
 		var egressCfg v1alpha1.EgressConfig
+		var netPolicy *v1alpha1.NetworkPolicySpec
 		if r.defaultEgressEnabled {
 			egressCfg = v1alpha1.EgressConfig{
 				Enabled:     true,
 				Image:       r.defaultEgressImage,
 				ExchangeURL: r.defaultEgressExchangeURL,
 			}
+			// The seeded templates are the out-of-the-box experience: with the
+			// sidecar on but an empty policy, CheckEgressAllowed denies every
+			// host (empty DefaultAction != Allow). Default to Allow so a fresh
+			// cluster's sandboxes can reach the internet; tighten per template.
+			netPolicy = &v1alpha1.NetworkPolicySpec{DefaultAction: v1alpha1.NetworkDefaultAllow}
 		}
 		tpl := v1alpha1.PodTemplate{
 			APIVersion: "cubepod.io/v1alpha1",
@@ -479,6 +485,7 @@ func (r *Reconciler) EnsureSeededTemplates(ctx context.Context) error {
 			},
 			Spec: v1alpha1.PodTemplateSpec{
 				Egress:           egressCfg,
+				NetworkPolicy:    netPolicy,
 				RuntimeClassName: r.defaultRuntimeClass,
 				Image:            seededImage,
 				PoddImage:        r.poddInjectorImage,
