@@ -116,6 +116,56 @@ func (s *DNSServer) ListenAndServe(addr string) error {
 	return err
 }
 
+// ListenAndServeTransparent binds UDP to the loopback addresses only and TCP to
+// addr. nftables DNATs sandbox DNS queries to the loopback listener, so binding
+// there makes the reply source address deterministic and lets conntrack
+// reverse-NAT the response back to the original resolver address. TCP DNS is
+// still delivered via `redirect` and therefore keeps the wildcard bind.
+func (s *DNSServer) ListenAndServeTransparent(addr string) error {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("dns transparent addr %q: %w", addr, err)
+	}
+	v4, err4 := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", port))
+	if err4 != nil {
+		return fmt.Errorf("dns udp4 loopback listen: %w", err4)
+	}
+	v6, err6 := net.ListenPacket("udp6", net.JoinHostPort("::1", port))
+	if err6 != nil {
+		_ = v4.Close()
+		return fmt.Errorf("dns udp6 loopback listen: %w", err6)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		_ = v4.Close()
+		_ = v6.Close()
+		return fmt.Errorf("dns tcp listen %q: %w", addr, err)
+	}
+
+	errCh := make(chan error, 3)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		errCh <- s.ServePacketConn(v4)
+	}()
+	go func() {
+		defer wg.Done()
+		errCh <- s.ServePacketConn(v6)
+	}()
+	go func() {
+		defer wg.Done()
+		errCh <- s.ServeTCPListener(ln)
+	}()
+
+	err = <-errCh
+	_ = v4.Close()
+	_ = v6.Close()
+	_ = ln.Close()
+	wg.Wait()
+	return err
+}
+
 // ServePacketConn serves UDP DNS queries on pc until pc is closed.
 func (s *DNSServer) ServePacketConn(pc net.PacketConn) error {
 	buf := make([]byte, 4096)

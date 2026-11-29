@@ -301,10 +301,14 @@ func main() {
 		dnsSrv := egress.NewDNSServer(egress.DNSConfig{
 			UpstreamAddr: *upstreamDNS,
 			GetPolicy:    proxy.GetPolicy,
-			Metrics:      proxy.Metrics(),
+			Metrics:      proxy.MetricsRegistry(),
 		})
 		go func() {
-			if err := dnsSrv.ListenAndServe(*dnsAddr); err != nil {
+			serve := dnsSrv.ListenAndServe
+			if transparentMode {
+				serve = dnsSrv.ListenAndServeTransparent
+			}
+			if err := serve(*dnsAddr); err != nil {
 				slog.Error("dns proxy failed", "err", err)
 				os.Exit(1)
 			}
