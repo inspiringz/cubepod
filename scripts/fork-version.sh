@@ -5,6 +5,9 @@
 #
 # Tag format:  v<upstream>.<patch>-fork.<n>     e.g. v0.8.1-fork.3
 # Chart semver: <upstream>.<patch>-fork.<n>     e.g. 0.8.1-fork.3
+# Python (PEP 440): <upstream>.<patch>+fork.<n>  e.g. 0.8.1+fork.1
+#   (PEP 440 has no "below the release" form that sorts like SemVer; the SDK is
+#   not published to PyPI, the local segment only has to be a valid version.)
 #
 # SemVer ordering: 0.8.1-fork.3 < 0.8.1 < 0.8.2-fork.1. A fork prerelease is
 # always "below" the upstream release it is based on, so after rebasing onto the
@@ -32,6 +35,7 @@ fi
 upstream="${BASH_REMATCH[1]}"
 n="${BASH_REMATCH[2]}"
 chart_version="${upstream}-fork.${n}"
+pep440_version="${upstream}+fork.${n}"
 
 if [[ "$cmd" == "print" ]]; then
   echo "$chart_version"
@@ -61,8 +65,8 @@ sed_i "s#ghcr.io/cubeplexai/cubepod-\([a-z-]*\):v0\.8\.1#ghcr.io/${owner}/cubepo
 sed_i "s/var Version = \"v0\.8\.1\"/var Version = \"${tag}\"/" pkg/version/version.go
 
 # Python / TypeScript SDK versions (so `pip show` / package.json match the tag)
-sed_i "s/^version = \"0\.8\.1\"/version = \"${chart_version}\"/" sdks/python/pyproject.toml
-sed_i "s/^__version__ = \"0\.8\.1\"/__version__ = \"${chart_version}\"/" sdks/python/cubepod/__init__.py
+sed_i "s/^version = \"0\.8\.1\"/version = \"${pep440_version}\"/" sdks/python/pyproject.toml
+sed_i "s/^__version__ = \"0\.8\.1\"/__version__ = \"${pep440_version}\"/" sdks/python/cubepod/__init__.py
 node -e "const fs=require('fs');const p='sdks/typescript/package.json';const j=JSON.parse(fs.readFileSync(p));j.version='${chart_version}';fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')"
 
 echo "fork-version: applied ${tag} (chart ${chart_version}) owner=${owner}"
