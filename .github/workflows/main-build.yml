@@ -87,11 +87,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Inject dev version
+        env:
+          SHA7: ${{ needs.chart.outputs.sha7 }}
+          CHART_VERSION: ${{ needs.chart.outputs.chart_version }}
         run: |
           set -euo pipefail
-          sha7="$(git rev-parse --short=7 HEAD)"
-          base="$(git describe --tags --match 'v[0-9]*' --abbrev=0 | sed 's/-fork\.[0-9]*$//; s/^v//')"
-          scripts/fork-version.sh dev "$sha7" "${base}-dev.$(date -u +%Y%m%d%H%M)" "$IMAGE_OWNER" >/dev/null
+          scripts/fork-version.sh dev "$SHA7" "$CHART_VERSION" "$IMAGE_OWNER" >/dev/null
 
       - uses: docker/setup-buildx-action@v3
 
