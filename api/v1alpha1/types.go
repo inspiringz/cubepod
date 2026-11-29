@@ -95,6 +95,14 @@ type PodTemplateSpec struct {
 	// Egress defines the cluster-level egress sidecar configuration.
 	Egress EgressConfig `json:"egress,omitempty"`
 
+	// NetworkPolicy is the operator-level default egress policy applied to every
+	// sandbox created from this template: upstream proxy, bypass hosts, header
+	// ops, traffic audit and SNI mismatch policy. A sandbox request that carries
+	// its own networkPolicy is merged on top (scalars and lists from the request
+	// win; headerOps are appended). Secret bindings are never inherited because
+	// they are per-API-key.
+	NetworkPolicy *NetworkPolicySpec `json:"networkPolicy,omitempty"`
+
 	// Names are the E2B aliases and tags ("my-template", "my-template:v1", "ubuntu:24.04").
 	Names []string `json:"names,omitempty"`
 
@@ -221,6 +229,61 @@ type SecretRefBinding struct {
 	AllowedHeaders []string `json:"allowedHeaders,omitempty"`
 }
 
+// Audit body capture limits. MaxBodyBytes is per body (request and response each),
+// not per record; a single record can therefore reach roughly twice the cap.
+const (
+	// DefaultAuditMaxBodyBytes is the per-body capture cap when maxBodyBytes is unset (1 MiB).
+	DefaultAuditMaxBodyBytes int64 = 1 << 20
+	// MaxAuditMaxBodyBytes is the highest per-body cap admission accepts (8 MiB).
+	MaxAuditMaxBodyBytes int64 = 8 << 20
+)
+
+// TrafficAuditConfig configures full-decryption HTTP(S) recording to an external recorder.
+// Enabling audit implies TLS termination for every outbound HTTPS host. Real secrets never
+// enter the sandbox; records leave the sidecar only over mTLS to the configured recorder.
+type TrafficAuditConfig struct {
+	Enabled      bool   `json:"enabled"`
+	RecorderURL  string `json:"recorderUrl,omitempty"`
+	RecordBodies *bool  `json:"recordBodies,omitempty"`
+	// MaxBodyBytes caps how many bytes of each request and response body are
+	// captured. Capture stops at the cap and the record is flagged truncated;
+	// the body itself still flows to its destination unmodified. Defaults to
+	// DefaultAuditMaxBodyBytes; values above MaxAuditMaxBodyBytes are clamped.
+	MaxBodyBytes   int64    `json:"maxBodyBytes,omitempty"`
+	InterceptPorts []int32  `json:"interceptPorts,omitempty"`
+	NonHTTPPolicy  string   `json:"nonHttpPolicy,omitempty"` // passthrough (default) | block
+	RedactHeaders  []string `json:"redactHeaders,omitempty"`
+}
+
+// HeaderOpAction is the operation applied to a request header.
+type HeaderOpAction string
+
+const (
+	HeaderOpAdd     HeaderOpAction = "add"
+	HeaderOpSet     HeaderOpAction = "set"
+	HeaderOpDel     HeaderOpAction = "del"
+	HeaderOpReplace HeaderOpAction = "replace"
+)
+
+// HeaderOp is one ordered request-header operation. Rules are evaluated in array order;
+// each named rule executes at most once per request.
+type HeaderOp struct {
+	Name        string         `json:"name,omitempty"`
+	Action      HeaderOpAction `json:"action"`
+	Header      string         `json:"header"`
+	Value       string         `json:"value,omitempty"`
+	MatchRegex  string         `json:"matchRegex,omitempty"`
+	MatchHosts  []string       `json:"matchHosts,omitempty"`
+	BypassHosts []string       `json:"bypassHosts,omitempty"`
+}
+
+// SNI host mismatch policy values.
+const (
+	SNIHostMismatchReject = "reject"
+	SNIHostMismatchAllow  = "allow"
+	SNIHostMismatchAudit  = "audit"
+)
+
 // NetworkPolicySpec configures per-sandbox DNS/nftables filtering and upstream proxy routing.
 type NetworkPolicySpec struct {
 	DefaultAction     NetworkDefaultAction  `json:"defaultAction"`
@@ -228,9 +291,39 @@ type NetworkPolicySpec struct {
 	DenyHosts         []string              `json:"denyHosts,omitempty"`
 	Egress            []NetworkEgressRule   `json:"egress,omitempty"`
 	UpstreamProxy     string                `json:"upstreamProxy,omitempty"`
+	ProxyBypassHosts  []string              `json:"proxyBypassHosts,omitempty"`
 	SecretBindings    []SecretBinding       `json:"secretBindings,omitempty"`
 	HeaderTransforms  []HeaderTransformRule `json:"headerTransforms,omitempty"`
+	HeaderOps         []HeaderOp            `json:"headerOps,omitempty"`
+	TrafficAudit      *TrafficAuditConfig   `json:"trafficAudit,omitempty"`
+	SNIHostMismatch   string                `json:"sniHostMismatch,omitempty"`
 	SecretRefBindings []SecretRefBinding    `json:"secretRefBindings,omitempty"`
+}
+
+// AuditRecordBodies resolves the recordBodies default (true when unset).
+func (c *TrafficAuditConfig) AuditRecordBodies() bool {
+	return c == nil || c.RecordBodies == nil || *c.RecordBodies
+}
+
+// AuditNonHTTPPolicy resolves the nonHttpPolicy default (passthrough when unset).
+func (c *TrafficAuditConfig) AuditNonHTTPPolicy() string {
+	if c == nil || strings.TrimSpace(c.NonHTTPPolicy) == "" {
+		return "passthrough"
+	}
+	return strings.ToLower(strings.TrimSpace(c.NonHTTPPolicy))
+}
+
+// SNIHostMismatchPolicy resolves the sniHostMismatch default (allow when unset).
+// An unrecognised value also falls back to allow so a typo cannot lock out traffic.
+func (s NetworkPolicySpec) SNIHostMismatchPolicy() string {
+	switch strings.ToLower(strings.TrimSpace(s.SNIHostMismatch)) {
+	case SNIHostMismatchReject, SNIHostMismatchAudit:
+		return strings.ToLower(strings.TrimSpace(s.SNIHostMismatch))
+	case SNIHostMismatchAllow:
+		return SNIHostMismatchAllow
+	default:
+		return SNIHostMismatchAllow
+	}
 }
 
 const (

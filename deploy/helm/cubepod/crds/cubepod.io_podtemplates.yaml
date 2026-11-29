@@ -64,6 +64,110 @@ spec:
                       type: string
                     exchangeUrl:
                       type: string
+                networkPolicy:
+                  type: object
+                  properties:
+                    defaultAction:
+                      type: string
+                      enum:
+                        - Allow
+                        - Deny
+                    allowHosts:
+                      type: array
+                      items:
+                        type: string
+                    denyHosts:
+                      type: array
+                      items:
+                        type: string
+                    egress:
+                      type: array
+                      items:
+                        type: object
+                        required:
+                          - action
+                          - target
+                        properties:
+                          action:
+                            type: string
+                            enum:
+                              - allow
+                              - deny
+                          target:
+                            type: string
+                    upstreamProxy:
+                      type: string
+                    proxyBypassHosts:
+                      type: array
+                      items:
+                        type: string
+                    sniHostMismatch:
+                      type: string
+                      default: allow
+                      enum:
+                        - reject
+                        - allow
+                        - audit
+                    headerOps:
+                      type: array
+                      items:
+                        type: object
+                        required:
+                          - action
+                          - header
+                        properties:
+                          name:
+                            type: string
+                          action:
+                            type: string
+                            enum:
+                              - add
+                              - set
+                              - del
+                              - replace
+                          header:
+                            type: string
+                          value:
+                            type: string
+                          matchRegex:
+                            type: string
+                          matchHosts:
+                            type: array
+                            items:
+                              type: string
+                          bypassHosts:
+                            type: array
+                            items:
+                              type: string
+                    trafficAudit:
+                      type: object
+                      properties:
+                        enabled:
+                          type: boolean
+                        recorderUrl:
+                          type: string
+                        recordBodies:
+                          type: boolean
+                        maxBodyBytes:
+                          type: integer
+                          format: int64
+                          minimum: 0
+                          maximum: 8388608
+                          default: 1048576
+                        interceptPorts:
+                          type: array
+                          items:
+                            type: integer
+                            format: int32
+                        nonHttpPolicy:
+                          type: string
+                          enum:
+                            - passthrough
+                            - block
+                        redactHeaders:
+                          type: array
+                          items:
+                            type: string
                 names:
                   type: array
                   items:

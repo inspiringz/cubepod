@@ -2549,6 +2549,12 @@ components:
               default: "20Gi"
             networkPolicy:
               type: object
+              description: |-
+                Per-sandbox egress policy. When the referenced PodTemplate carries a
+                `spec.networkPolicy`, the request policy is merged on top of it:
+                scalar fields and lists in the request win, `headerOps` are appended
+                to the template's, and secret bindings are never inherited from the
+                template. *Changed in vNEXT*: PodTemplate-level defaults.
               properties:
                 defaultAction:
                   type: string
@@ -2576,6 +2582,87 @@ components:
                         type: string
                 upstreamProxy:
                   type: string
+                proxyBypassHosts:
+                  type: array
+                  description: Host patterns that bypass upstreamProxy and dial direct. Evaluated with dot-boundary wildcard matching before upstreamProxy.
+                  items:
+                    type: string
+                sniHostMismatch:
+                  type: string
+                  description: Policy when the TLS SNI differs from the HTTP Host or :authority. allow forwards (default); audit forwards and flags; reject returns 421 to preserve the domain-fronting defence.
+                  enum: [reject, allow, audit]
+                  default: allow
+                headerOps:
+                  type: array
+                  description: Ordered request-header operations. Each rule applies when the host matches matchHosts and does not match bypassHosts. Streaming and upgrade requests are exempt.
+                  items:
+                    type: object
+                    required: [action, header]
+                    properties:
+                      name:
+                        type: string
+                      action:
+                        type: string
+                        enum: [add, set, del, replace]
+                      header:
+                        type: string
+                      value:
+                        type: string
+                      matchRegex:
+                        type: string
+                      matchHosts:
+                        type: array
+                        items:
+                          type: string
+                      bypassHosts:
+                        type: array
+                        items:
+                          type: string
+                headerTransforms:
+                  type: array
+                  description: Deprecated alias for headerOps with action set. Retained for E2B network.rules compatibility.
+                  items:
+                    type: object
+                    properties:
+                      host:
+                        type: string
+                      headers:
+                        type: object
+                        additionalProperties:
+                          type: string
+                trafficAudit:
+                  type: object
+                  description: Full-decryption HTTP(S) traffic recording to an external recorder over mTLS. Enabling audit implies TLS termination for every outbound HTTPS host.
+                  properties:
+                    enabled:
+                      type: boolean
+                    recorderUrl:
+                      type: string
+                      description: HTTPS endpoint that accepts POST /v1/records.
+                    recordBodies:
+                      type: boolean
+                      default: true
+                    maxBodyBytes:
+                      type: integer
+                      format: int64
+                      default: 1048576
+                      minimum: 0
+                      maximum: 8388608
+                      description: Per-body capture cap in bytes. Request and response bodies are each capped independently. Capture stops at the cap and the record is flagged truncated; the body still reaches its destination unmodified. Values above 8388608 are clamped.
+                    interceptPorts:
+                      type: array
+                      items:
+                        type: integer
+                        format: int32
+                    nonHttpPolicy:
+                      type: string
+                      enum: [passthrough, block]
+                      default: passthrough
+                    redactHeaders:
+                      type: array
+                      description: Header names whose values are replaced with [REDACTED] before emission. Empty means no redaction.
+                      items:
+                        type: string
                 secretBindings:
                   type: array
                   items:
