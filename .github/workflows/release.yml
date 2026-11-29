@@ -66,21 +66,33 @@ jobs:
           echo "chart_version=${chart_version}" >> "$GITHUB_OUTPUT"
           echo "release: $RELEASE_TAG  chart: $chart_version  images: ghcr.io/$IMAGE_OWNER/cubepod-*:$RELEASE_TAG"
 
-      # Fork-specific changes since the upstream release this tag is based on
-      # (v0.8.1-fork.N -> commits on top of upstream tag v0.8.1).
-      - name: Collect changes since upstream base
+      # Fork-specific changes in this release: commits since the previous fork
+      # tag of the same upstream base (v0.8.1-fork.N-1..v0.8.1-fork.N), or since
+      # the upstream tag for the first fork build on a new base. Only fork tags
+      # are guaranteed to exist in this repository.
+      - name: Collect changes since the previous fork tag
         run: |
           set -euo pipefail
           base="v${RELEASE_TAG#v}"        # v0.8.1-fork.N
-          base="v${base%%-fork.*}"        # v0.8.1
-          if git rev-parse -q --verify "refs/tags/${base}" >/dev/null; then
+          base="${base%%-fork.*}"         # v0.8.1
+          prev=""
+          for t in $(git tag -l "${base}-fork.*" --sort=-v:refname); do
+            if git merge-base --is-ancestor "$t" HEAD && [ "$t" != "$RELEASE_TAG" ]; then
+              prev="$t"; break
+            fi
+          done
+          if [ -n "$prev" ]; then
+            range="${prev}..HEAD"
+            label="since \`${prev}\`"
+          elif git rev-parse -q --verify "refs/tags/${base}" >/dev/null; then
             range="${base}..HEAD"
+            label="since upstream \`${base}\`"
           else
-            # Upstream tag not fetched: fall back to the fork's own history.
             range="HEAD"
+            label="(full history; upstream tag ${base} not present)"
           fi
           {
-            echo "### Changes since upstream \`${base}\`"
+            echo "### Changes ${label}"
             echo
             git log --reverse --format='- %s (`%h`)' "${range}"
           } > CHANGES.md
