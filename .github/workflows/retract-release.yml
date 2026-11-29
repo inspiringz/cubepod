@@ -43,9 +43,9 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag }}"
-          for pkg in cubepod-podd cubepod-controller cubepod-gateway cubepod-egress cubepod-sandbox cubepod-desktop "cubepod%2Fcharts"; do
-            versions=$(gh api "/users/${OWNER}/packages/container/${pkg}/versions" --paginate 2>/dev/null || echo '[]')
-            for id in $(echo "$versions" | jq -r --arg tag "$TAG" '.[] | select((.metadata.container.tags // []) | index($tag)) | .id'); do
+          for pkg in cubepod-podd cubepod-controller cubepod-gateway cubepod-egress cubepod-sandbox cubepod-desktop "charts%2Fcubepod"; do
+            versions=$(gh api "/users/${OWNER}/packages/container/${pkg}/versions" --paginate)
+            for id in $(echo "$versions" | jq -r --arg tag "$TAG" 'select(type=="array") | .[] | select((.metadata.container.tags // []) | index($tag)) | .id'); do
               gh api -X DELETE "/users/${OWNER}/packages/container/${pkg}/versions/${id}"
               echo "deleted ${pkg} version ${id} (${TAG})"
             done
