@@ -5,6 +5,11 @@ description: Prepare and publish CubePod releases across Rust crates, Go control
 
 # CubePod release workflow
 
+> **This repository is a fork.** Follow [docs/fork-releasing.md](../../../docs/fork-releasing.md):
+> tags are `v<upstream>-fork.<n>`, versions are injected by `scripts/fork-version.sh` in CI,
+> and only GitHub artifacts (binaries, GHCR images, Helm OCI, manifest) are published.
+> The sequence below is the upstream process and is kept for reference only.
+
 Use this skill when preparing or publishing a CubePod release. Exact version sources, verification commands, and changelog rules live in [docs/releasing.md](../../../docs/releasing.md) — **read that file before acting**.
 
 ## Required sequence

@@ -1,5 +1,7 @@
 # Releasing CubePod
 
+> This is the upstream release process. This fork uses [fork-releasing.md](fork-releasing.md) instead.
+
 How to cut a CubePod release. This is a developer process document — do not publish it to `website/`.
 
 User-facing deployment guides live under `website/src/content/docs/deployment/` (English) and `website/src/content/docs/zh/deployment/` (Simplified Chinese). Keep those examples synchronized with the released version.

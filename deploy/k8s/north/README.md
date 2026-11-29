@@ -84,9 +84,10 @@ sudo bash deploy/k8s/north/05-verify.sh
 
 ### `04-install-cubepod.sh`
 - `CUBEPOD_IMAGE_SOURCE=local`（默认）：本机 `docker build` 5 个镜像 → `docker save | ssh | ctr -n k8s.io images import` → helm 用 `pullPolicy: Never`
-- `CUBEPOD_IMAGE_SOURCE=registry`：不构建，values 里改 registry/repository/tag 指向你的 registry
+- `CUBEPOD_IMAGE_SOURCE=registry`：不构建，直接用 fork release 发布到 GHCR 的镜像，例如 `CUBEPOD_IMAGE_SOURCE=registry CUBEPOD_IMAGE_OWNER=inspiringz CUBEPOD_IMAGE_TAG=v0.8.1-fork.1`（`CUBEPOD_IMAGE_TAG` 为 `dev` 时 helm 默认拉 `ghcr.io/cubeplexai/cubepod-*`，即上游镜像，不含本 fork 的 egress 改动）
 - 自动确保 `cubepod-workloads` namespace 存在（Helm 三向合并不会重建被外部删除的 namespace）
 - `CUBEPOD_IMAGE_TAG` 非 `dev` 时自动覆盖各组件 tag
+- 发布新镜像版本见 [docs/fork-releasing.md](../../../docs/fork-releasing.md)
 
 ### `05-verify.sh`
 创建一个真实 sandbox 跑 23 项检查，结束后**通过 API 删除**（直接删 Pod 会留下孤儿 PVC/LV）。覆盖：节点 Ready、RuntimeClass、StorageClass、VG 空间、controller/gateway、CA Secret、seeded 模板尺寸、Kata runtime、双容器、Block PVC、LV、`persistent OverlayFS root active`（真 pivot_root）、egress 启动、DNS、HTTP、HTTPS+MITM issuer、headerOps、recorder URL、egress metrics。
