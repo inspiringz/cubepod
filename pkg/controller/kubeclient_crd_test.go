@@ -21,6 +21,7 @@ type mockCRDServer struct {
 	mu                 sync.RWMutex
 	podBoxes           map[string]v1alpha1.PodBox
 	podWarmPools       map[string]v1alpha1.PodWarmPool
+	podTemplates       map[string]v1alpha1.PodTemplate
 	volumeSnapshots    map[string]controller.VolumeSnapshot
 	getCalls           int
 	postCalls          int
@@ -40,6 +41,7 @@ func newMockCRDServer() (*mockCRDServer, *httptest.Server) {
 	m := &mockCRDServer{
 		podBoxes:        make(map[string]v1alpha1.PodBox),
 		podWarmPools:    make(map[string]v1alpha1.PodWarmPool),
+		podTemplates:    make(map[string]v1alpha1.PodTemplate),
 		volumeSnapshots: make(map[string]controller.VolumeSnapshot),
 	}
 
@@ -153,6 +155,93 @@ func newMockCRDServer() (*mockCRDServer, *httptest.Server) {
 
 		ns := parts[0]
 		resource := parts[1]
+
+		if resource == "podtemplates" {
+			if len(parts) == 2 {
+				switch r.Method {
+				case http.MethodGet:
+					items := make([]v1alpha1.PodTemplate, 0, len(m.podTemplates))
+					for _, tpl := range m.podTemplates {
+						items = append(items, tpl)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(v1alpha1.PodTemplateList{
+						APIVersion: "cubepod.io/v1alpha1",
+						Kind:       "PodTemplateList",
+						Items:      items,
+					})
+					return
+				case http.MethodPost:
+					var tpl v1alpha1.PodTemplate
+					if err := json.NewDecoder(r.Body).Decode(&tpl); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					tplKey := fmt.Sprintf("%s/%s", ns, tpl.Metadata.Name)
+					if _, exists := m.podTemplates[tplKey]; exists {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusConflict)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"kind": "Status", "status": "Failure",
+							"message": fmt.Sprintf("podtemplates.cubepod.io %q already exists", tpl.Metadata.Name),
+							"reason":  "AlreadyExists", "code": 409,
+						})
+						return
+					}
+					if tpl.Metadata.ResourceVersion == "" {
+						tpl.Metadata.ResourceVersion = "1"
+					}
+					tpl.Metadata.Namespace = ns
+					m.podTemplates[tplKey] = tpl
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(tpl)
+					return
+				default:
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+			}
+
+			// /podtemplates/{name} or /podtemplates/{name}/status
+			if len(parts) >= 3 {
+				name := parts[2]
+				tplKey := fmt.Sprintf("%s/%s", ns, name)
+				switch {
+				case len(parts) == 3 && r.Method == http.MethodGet:
+					tpl, ok := m.podTemplates[tplKey]
+					if !ok {
+						http.NotFound(w, r)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(tpl)
+					return
+				case len(parts) == 4 && parts[3] == "status" && r.Method == http.MethodPut:
+					existing, ok := m.podTemplates[tplKey]
+					if !ok {
+						http.NotFound(w, r)
+						return
+					}
+					var body v1alpha1.PodTemplate
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					existing.Status = body.Status
+					existing.Metadata.ResourceVersion = "2"
+					m.podTemplates[tplKey] = existing
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(existing)
+					return
+				default:
+					http.NotFound(w, r)
+					return
+				}
+			}
+			http.NotFound(w, r)
+			return
+		}
 
 		if resource == "podwarmpools" {
 			// List or Create: /apis/cubepod.io/v1alpha1/namespaces/{ns}/podwarmpools

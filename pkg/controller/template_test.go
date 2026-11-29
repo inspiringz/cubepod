@@ -71,8 +71,9 @@ func TestCEP0019_TemplateCatalogAndBuild(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ResolveTemplate(%q) failed: %v", alias, err)
 			}
-			if res.Image != "cubeplex-ubuntu24-desktop:latest" {
-				t.Fatalf("expected cubeplex-ubuntu24-desktop:latest for alias %q, got %s", alias, res.Image)
+			// Seeded templates all resolve to the configured default sandbox image.
+			if res.Image != "ubuntu:24.04" {
+				t.Fatalf("expected default sandbox image for alias %q, got %s", alias, res.Image)
 			}
 		}
 		// Any other string uses defaultTemplate
@@ -93,8 +94,8 @@ func TestCEP0019_TemplateCatalogAndBuild(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ResolveTemplate(%q) failed: %v", alias, err)
 			}
-			if res.Image != "cubeplex-ubuntu24-desktop:latest" {
-				t.Fatalf("expected cubeplex-ubuntu24-desktop:latest, got %s", res.Image)
+			if res.Image != "ubuntu:24.04" {
+				t.Fatalf("expected default sandbox image for alias %q, got %s", alias, res.Image)
 			}
 			if res.CPUCount != 2 || res.MemoryMB != 2048 {
 				t.Fatalf("expected CPU 2 Mem 2048, got %d / %d", res.CPUCount, res.MemoryMB)
@@ -1239,7 +1240,7 @@ func TestCEP0019_TemplateCatalogAndBuild(t *testing.T) {
 		if !ok {
 			t.Fatalf("GetPodTemplate failed")
 		}
-		if tpl1.Spec.DiskSizeMB != 10240 || tpl1.Spec.Storage.RootfsSize != "10240Mi" || tpl1.Spec.Storage.WorkspaceSize != "20Gi" {
+		if tpl1.Spec.DiskSizeMB != 10240 || tpl1.Spec.Storage.RootfsSize != "10240Mi" || tpl1.Spec.Storage.WorkspaceSize != "5Gi" {
 			t.Fatalf("unexpected sizing: disk=%d rootfs=%s ws=%s", tpl1.Spec.DiskSizeMB, tpl1.Spec.Storage.RootfsSize, tpl1.Spec.Storage.WorkspaceSize)
 		}
 		if tpl1.Spec.Resources.CPULimit != "2" || tpl1.Spec.Resources.MemoryLimit != "1024Mi" || tpl1.Spec.Resources.MemoryRequest != "1024Mi" {

@@ -22,6 +22,7 @@ type mockK8sServer struct {
 	mu           sync.RWMutex
 	pvcs         map[string]map[string]any
 	pods         map[string]map[string]any
+	podTemplates map[string]map[string]any
 	conflictNext map[string]bool
 	deletedPVCs  []string
 	deletedPods  []string
@@ -31,6 +32,7 @@ func newMockK8sServer() (*mockK8sServer, *httptest.Server) {
 	m := &mockK8sServer{
 		pvcs:         make(map[string]map[string]any),
 		pods:         make(map[string]map[string]any),
+		podTemplates: make(map[string]map[string]any),
 		conflictNext: make(map[string]bool),
 	}
 
@@ -39,6 +41,65 @@ func newMockK8sServer() (*mockK8sServer, *httptest.Server) {
 		defer m.mu.Unlock()
 
 		path := r.URL.Path
+
+		// PodTemplate endpoints: /apis/cubepod.io/v1alpha1/namespaces/{ns}/podtemplates[/{name}[/status]]
+		if strings.HasPrefix(path, "/apis/cubepod.io/v1alpha1/namespaces/cubepod-workloads/podtemplates") {
+			sub := strings.TrimPrefix(path, "/apis/cubepod.io/v1alpha1/namespaces/cubepod-workloads/podtemplates")
+			switch {
+			case sub == "" || sub == "/":
+				if r.Method == http.MethodPost {
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					meta := body["metadata"].(map[string]any)
+					name := meta["name"].(string)
+					if _, exists := m.podTemplates[name]; exists {
+						http.Error(w, `{"kind":"Status","status":"Failure","reason":"AlreadyExists","code":409}`, http.StatusConflict)
+						return
+					}
+					meta["resourceVersion"] = "1"
+					m.podTemplates[name] = body
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(body)
+					return
+				}
+				items := make([]map[string]any, 0, len(m.podTemplates))
+				for _, tpl := range m.podTemplates {
+					items = append(items, tpl)
+				}
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"apiVersion": "cubepod.io/v1alpha1",
+					"kind":       "PodTemplateList",
+					"items":      items,
+				})
+				return
+			case strings.HasSuffix(sub, "/status"):
+				name := strings.TrimSuffix(strings.TrimPrefix(sub, "/"), "/status")
+				existing, ok := m.podTemplates[name]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body != nil {
+					existing["status"] = body["status"]
+				}
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(existing)
+				return
+			default:
+				name := strings.TrimPrefix(sub, "/")
+				existing, ok := m.podTemplates[name]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(existing)
+			}
+			return
+		}
 
 		// PVC endpoints: /api/v1/namespaces/{ns}/persistentvolumeclaims[/{name}]
 		if strings.HasPrefix(path, "/api/v1/namespaces/cubepod-workloads/persistentvolumeclaims") {

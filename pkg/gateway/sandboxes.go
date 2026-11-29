@@ -126,6 +126,32 @@ func cloneNetworkPolicy(p *v1alpha1.NetworkPolicySpec) *v1alpha1.NetworkPolicySp
 			cp.SecretRefBindings[i] = rbCopy
 		}
 	}
+	if len(p.ProxyBypassHosts) > 0 {
+		cp.ProxyBypassHosts = append([]string(nil), p.ProxyBypassHosts...)
+	}
+	if len(p.HeaderOps) > 0 {
+		cp.HeaderOps = make([]v1alpha1.HeaderOp, len(p.HeaderOps))
+		for i, op := range p.HeaderOps {
+			opCopy := op
+			if len(op.MatchHosts) > 0 {
+				opCopy.MatchHosts = append([]string(nil), op.MatchHosts...)
+			}
+			if len(op.BypassHosts) > 0 {
+				opCopy.BypassHosts = append([]string(nil), op.BypassHosts...)
+			}
+			cp.HeaderOps[i] = opCopy
+		}
+	}
+	if p.TrafficAudit != nil {
+		taCopy := *p.TrafficAudit
+		if len(p.TrafficAudit.InterceptPorts) > 0 {
+			taCopy.InterceptPorts = append([]int32(nil), p.TrafficAudit.InterceptPorts...)
+		}
+		if len(p.TrafficAudit.RedactHeaders) > 0 {
+			taCopy.RedactHeaders = append([]string(nil), p.TrafficAudit.RedactHeaders...)
+		}
+		cp.TrafficAudit = &taCopy
+	}
 	return &cp
 }
 
@@ -706,6 +732,7 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	var memoryMB = 2048
 	var diskSizeMB = 10240
 	var resolvedReadyCmd string
+	var templateNetPolicy *v1alpha1.NetworkPolicySpec
 
 	tplSyncStart := time.Now()
 	if s.E2BTemplateAPIEnabled() {
@@ -733,6 +760,7 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 		memoryMB = int(resolved.MemoryMB)
 		diskSizeMB = int(resolved.DiskSizeMB)
 		resolvedReadyCmd = resolved.ReadyCmd
+		templateNetPolicy = cloneNetworkPolicy(resolved.TemplateSpec.NetworkPolicy)
 		if rawTemplateID == "" {
 			req.TemplateID = "base"
 		} else {
@@ -756,6 +784,17 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	if !s.FeatureGateEnabled(FeatureGateTransparentEgress) && (req.Network != nil || req.NetworkPolicy != nil || req.Extension.NetworkPolicy != nil || len(req.Extension.SecretBindings) > 0) {
 		writeError(w, http.StatusNotImplemented, "transparent egress feature gate is disabled")
 		return
+	}
+	if !s.FeatureGateEnabled(FeatureGateEgressProxyAudit) {
+		for _, p := range []*v1alpha1.NetworkPolicySpec{req.NetworkPolicy, req.Extension.NetworkPolicy, templateNetPolicy} {
+			if p == nil {
+				continue
+			}
+			if (p.TrafficAudit != nil && p.TrafficAudit.Enabled) || len(p.HeaderOps) > 0 {
+				writeError(w, http.StatusNotImplemented, "egress proxy audit feature gate is disabled")
+				return
+			}
+		}
 	}
 	if !s.FeatureGateEnabled(FeatureGateE2BSecretsAPI) {
 		for _, sb := range req.Extension.SecretBindings {
@@ -803,6 +842,11 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	if netPolicy == nil {
 		netPolicy = cloneNetworkPolicy(req.NetworkPolicy)
 	}
+	// Template-level defaults are the operator baseline; the request is layered
+	// on top (headerOps appended, secret bindings never inherited).
+	if merged := controller.MergeTemplateNetworkPolicy(templateNetPolicy, netPolicy); merged != nil {
+		netPolicy = merged
+	}
 
 	id := fmt.Sprintf("cpod-%d", time.Now().UnixNano())
 	resolvedNetPolicy, secretEnvVars, secErr := s.resolveSandboxSecretsAndNetwork(managementAPIKey(r), id, &req, netPolicy)
@@ -834,14 +878,17 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 
 	// Persistent volume mounts or per-sandbox network/secret policies must be
 	// present on the pod at create time, so a pre-warmed standby cannot be claimed.
-	if len(plannedMounts) > 0 || netPolicy != nil {
+	// A template-level policy also disables claim: warm pods are provisioned
+	// without a policy and a mismatch would leave the sidecar with the wrong
+	// policy.json.
+	if len(plannedMounts) > 0 || netPolicy != nil || templateNetPolicy != nil {
 		spec.WarmPoolRef = ""
 	}
 
 	// Automatic WarmPool Claim: skip when deterministic VolumeKey, volume mounts,
 	// or custom network/secret policies are requested.
 	warmLookupStart := time.Now()
-	if spec.WarmPoolRef == "" && volumeKey == "" && len(plannedMounts) == 0 && netPolicy == nil {
+	if spec.WarmPoolRef == "" && volumeKey == "" && len(plannedMounts) == 0 && netPolicy == nil && templateNetPolicy == nil {
 		warmPoolName := s.reconciler.FindAvailableWarmPool(req.TemplateID)
 		if warmPoolName == "" {
 			// Run a lightweight warmpool sync to discover any newly added standby pods before falling back to cold start

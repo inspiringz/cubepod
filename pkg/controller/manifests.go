@@ -525,6 +525,10 @@ type PodBuildOptions struct {
 	PoddInjectionMode string
 	PoddHostPath      string
 	DefaultPoddImage  string
+	// AuditRecorderSecret is the Kubernetes Secret holding tls.crt, tls.key and
+	// ca.crt for the egress sidecar's mTLS connection to the traffic recorder.
+	// Empty disables audit recorder mounting.
+	AuditRecorderSecret string
 }
 
 // BuildKataPod synthesizes the complete Kubernetes Pod manifest for running a Kata or container sandbox.
@@ -810,6 +814,26 @@ func BuildPodManifest(boxName string, tpl v1alpha1.PodTemplateSpec, spec v1alpha
 				Value: spec.NetworkPolicy.UpstreamProxy,
 			})
 		}
+		if spec.NetworkPolicy != nil && spec.NetworkPolicy.TrafficAudit != nil && spec.NetworkPolicy.TrafficAudit.Enabled {
+			egressEnv = append(egressEnv, EnvVar{
+				Name:  "CUBEPOD_RECORDER_URL",
+				Value: spec.NetworkPolicy.TrafficAudit.RecorderURL,
+			})
+			if len(spec.NetworkPolicy.TrafficAudit.InterceptPorts) > 0 {
+				ports := make([]string, 0, len(spec.NetworkPolicy.TrafficAudit.InterceptPorts))
+				for _, p := range spec.NetworkPolicy.TrafficAudit.InterceptPorts {
+					if p > 0 && p <= 65535 {
+						ports = append(ports, strconv.Itoa(int(p)))
+					}
+				}
+				if len(ports) > 0 {
+					egressEnv = append(egressEnv, EnvVar{
+						Name:  "CUBEPOD_INTERCEPT_PORTS",
+						Value: strings.Join(ports, ","),
+					})
+				}
+			}
+		}
 		if opts.TransparentEgress {
 			egressEnv = append(egressEnv, EnvVar{
 				Name:  "CUBEPOD_TRANSPARENT",
@@ -846,6 +870,17 @@ func BuildPodManifest(boxName string, tpl v1alpha1.PodTemplateSpec, spec v1alpha
 					Add: []string{"NET_ADMIN"},
 				},
 			}
+		}
+		if opts.AuditRecorderSecret != "" {
+			volumes = append(volumes, VolumeManifest{
+				Name:       "egress-recorder",
+				SecretName: opts.AuditRecorderSecret,
+			})
+			egressContainer.VolumeMounts = append(egressContainer.VolumeMounts, VolumeMount{
+				Name:      "egress-recorder",
+				MountPath: "/etc/cubepod/recorder/certs",
+				ReadOnly:  true,
+			})
 		}
 		containers = append(containers, mainContainer, egressContainer)
 	} else {

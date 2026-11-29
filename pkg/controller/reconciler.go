@@ -133,6 +133,20 @@ func WithDefaultSandboxImage(img string) ReconcilerOption {
 	}
 }
 
+// WithDefaultVolumeSizes configures the rootfs and workspace PVC sizes used by
+// seeded templates, the fallback default template and E2B templates that do
+// not carry their own storage block. Empty values keep the built-in defaults.
+func WithDefaultVolumeSizes(rootfsSize, workspaceSize string) ReconcilerOption {
+	return func(r *Reconciler) {
+		if s := strings.TrimSpace(rootfsSize); s != "" {
+			r.defaultRootfsSize = s
+		}
+		if s := strings.TrimSpace(workspaceSize); s != "" {
+			r.defaultWorkspaceSize = s
+		}
+	}
+}
+
 // WithDefaultEgressImage configures the default cubepod-egress sidecar image when a template leaves egress.image empty.
 func WithDefaultEgressImage(img string) ReconcilerOption {
 	return func(r *Reconciler) {
@@ -146,6 +160,15 @@ func WithDefaultEgressImage(img string) ReconcilerOption {
 func WithTransparentEgress(enabled bool) ReconcilerOption {
 	return func(r *Reconciler) {
 		r.transparentEgress = enabled
+	}
+}
+
+// WithAuditRecorderSecret configures the Kubernetes Secret holding the traffic
+// recorder client certificate (tls.crt, tls.key, ca.crt). It is mounted into
+// every egress sidecar at /etc/cubepod/recorder/certs. Empty disables mounting.
+func WithAuditRecorderSecret(name string) ReconcilerOption {
+	return func(r *Reconciler) {
+		r.auditRecorderSecret = strings.TrimSpace(name)
 	}
 }
 
@@ -292,6 +315,17 @@ func WithEgressCA(ca *egress.CA) ReconcilerOption {
 	}
 }
 
+// WithEgressCASecret configures the Kubernetes Secret where the egress root CA
+// is persisted. An empty namespace falls back to the workload namespace. Call
+// PersistEgressCA after the reconciler is constructed so all replicas converge
+// on one CA.
+func WithEgressCASecret(name, namespace string) ReconcilerOption {
+	return func(r *Reconciler) {
+		r.egressCASecretName = strings.TrimSpace(name)
+		r.egressCASecretNamespace = strings.TrimSpace(namespace)
+	}
+}
+
 // WithDefaultImagePullSecrets configures default Kubernetes imagePullSecrets attached to sandbox Pods.
 func WithDefaultImagePullSecrets(secrets ...string) ReconcilerOption {
 	return func(r *Reconciler) {
@@ -341,10 +375,13 @@ type Reconciler struct {
 	poddInjectionMode        string // "initContainer" (default) or "hostPath"
 	poddHostPath             string // default "/var/lib/cubepod/bin/active"
 	defaultSandboxImage      string // default "ubuntu:24.04"
+	defaultRootfsSize        string // default "3Gi"
+	defaultWorkspaceSize     string // default "5Gi"
 	defaultEgressImage       string
 	defaultEgressExchangeURL string
 	defaultEgressEnabled     bool
 	transparentEgress        bool
+	auditRecorderSecret      string
 	forkMode                 string // "pvc-clone" or "snapshot", default "pvc-clone"
 	volumeSnapshotClass      string
 	FailWarmPoolClaim        bool
@@ -369,6 +406,8 @@ type Reconciler struct {
 	forkMetrics              forkMetricsCollector
 	phaseMetrics             reconcilePhaseMetricsCollector
 	egressCA                 *egress.CA
+	egressCASecretName       string
+	egressCASecretNamespace  string
 	egressUpstreamCAPEM      []byte
 	volumeNFS                VolumeNFSSettings
 	volumeNFSLeases          map[string]string
@@ -543,6 +582,8 @@ func NewReconciler(opts ...ReconcilerOption) *Reconciler {
 		poddInjectionMode:    PoddInjectionModeInitContainer,
 		poddHostPath:         DefaultPoddHostPath,
 		defaultSandboxImage:  "ubuntu:24.04",
+		defaultRootfsSize:    "3Gi",
+		defaultWorkspaceSize: "5Gi",
 		transparentEgress:    true,
 		forkMode:             "pvc-clone",
 		e2bTemplateAPI:       true,
@@ -576,8 +617,38 @@ func NewReconciler(opts ...ReconcilerOption) *Reconciler {
 		_ = r.loadLocalTemplates(context.Background())
 	}
 	_ = r.SyncTemplatesFromKube(context.Background())
-	_ = r.EnsureSeededTemplates(context.Background())
+	r.seedTemplatesWithRetry(context.Background())
 	return r
+}
+
+// seedTemplatesWithRetry retries EnsureSeededTemplates a bounded number of
+// times so that a freshly installed cluster whose CRD storage is still
+// (re)initializing (HTTP 429) does not end up without the default templates.
+func (r *Reconciler) seedTemplatesWithRetry(ctx context.Context) {
+	const attempts = 6
+	delay := 500 * time.Millisecond
+	for i := 1; i <= attempts; i++ {
+		err := r.EnsureSeededTemplates(ctx)
+		if err == nil {
+			if i > 1 {
+				slog.Info("seeded default PodTemplates", "attempt", i)
+			}
+			return
+		}
+		if i == attempts {
+			slog.Error("failed to seed default PodTemplates; templates can still be created via the API", "err", err, "attempts", attempts)
+			return
+		}
+		slog.Warn("seeding default PodTemplates failed; retrying", "err", err, "attempt", i)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if delay < 2*time.Second {
+			delay *= 2
+		}
+	}
 }
 
 // EgressCA returns the configured root CA used to mint per-sandbox mTLS client certificates.
@@ -585,6 +656,154 @@ func (r *Reconciler) EgressCA() *egress.CA {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.egressCA
+}
+
+// PersistEgressCA stores the egress root CA (ca.crt / ca.key) in the configured
+// Kubernetes Secret so every gateway/controller replica and every restart uses
+// the same CA. If the Secret already exists it is adopted and the in-memory CA
+// is replaced by the persisted one so multi-replica deployments converge.
+// The Secret is written once; existing data is never overwritten.
+func (r *Reconciler) PersistEgressCA(ctx context.Context) error {
+	r.mu.RLock()
+	name := r.egressCASecretName
+	ns := r.egressCASecretNamespace
+	if ns == "" {
+		ns = r.namespace
+	}
+	kc := r.kubeClient
+	ca := r.egressCA
+	r.mu.RUnlock()
+	if name == "" || kc == nil {
+		return nil
+	}
+	if ca == nil {
+		return fmt.Errorf("egress CA not initialized")
+	}
+	if existing, err := kc.GetSecret(ctx, ns, name); err == nil && existing != nil {
+		certPEM, keyPEM := existing.Data["ca.crt"], existing.Data["ca.key"]
+		if len(certPEM) > 0 && len(keyPEM) > 0 {
+			persisted, loadErr := egress.LoadCA(certPEM, keyPEM)
+			if loadErr != nil {
+				return fmt.Errorf("persisted egress CA in %s/%s is invalid: %w", ns, name, loadErr)
+			}
+			r.mu.Lock()
+			r.egressCA = persisted
+			r.mu.Unlock()
+			return nil
+		}
+	}
+	err := kc.CreateSecret(ctx, KubeSecret{
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Metadata: v1alpha1.ObjectMeta{
+			Name:      name,
+			Namespace: ns,
+			Labels: map[string]string{
+				"app.kubernetes.io/name": "cubepod",
+			},
+		},
+		Type: "Opaque",
+		Data: map[string][]byte{
+			"ca.crt": ca.CACertPEM(),
+			"ca.key": ca.CAKeyPEM(),
+		},
+	})
+	if err != nil && !isSecretAlreadyExistsError(err) {
+		return fmt.Errorf("failed to persist egress CA secret %s/%s: %w", ns, name, err)
+	}
+	return nil
+}
+
+// RecorderServerCertSecret returns the Secret name holding the recorder
+// server certificate issued by the egress root CA.
+func RecorderServerCertSecret(caSecretName string) string {
+	if caSecretName == "" {
+		return ""
+	}
+	return caSecretName + "-recorder"
+}
+
+// EnsureRecorderServerCert issues a server certificate for the traffic
+// recorder from the egress root CA and stores it in
+// <caSecretName>-recorder. Existing certificates are reused while still
+// valid (notBefore <= now + margin <= notAfter) and cover the requested hosts.
+func (r *Reconciler) EnsureRecorderServerCert(ctx context.Context, hosts []string) error {
+	r.mu.RLock()
+	name := RecorderServerCertSecret(r.egressCASecretName)
+	ns := r.egressCASecretNamespace
+	if ns == "" {
+		ns = r.namespace
+	}
+	kc := r.kubeClient
+	ca := r.egressCA
+	r.mu.RUnlock()
+	if name == "" || kc == nil || ca == nil {
+		return nil
+	}
+	if existing, err := kc.GetSecret(ctx, ns, name); err == nil && existing != nil {
+		if isServerCertValidForHosts(existing.Data["tls.crt"], ca, hosts, 30*24*time.Hour) {
+			return nil
+		}
+	}
+	certPEM, keyPEM, err := ca.MintServerCert(hosts, 365*24*time.Hour)
+	if err != nil {
+		return fmt.Errorf("failed to mint recorder server certificate: %w", err)
+	}
+	data := map[string][]byte{
+		"ca.crt":  ca.CACertPEM(),
+		"tls.crt": certPEM,
+		"tls.key": keyPEM,
+	}
+	secret := KubeSecret{
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Metadata: v1alpha1.ObjectMeta{
+			Name:      name,
+			Namespace: ns,
+			Labels: map[string]string{
+				"app.kubernetes.io/name": "cubepod",
+			},
+		},
+		Type: "Opaque",
+		Data: data,
+	}
+	if err := kc.CreateSecret(ctx, secret); err != nil {
+		if !isSecretAlreadyExistsError(err) {
+			return fmt.Errorf("failed to create recorder server cert secret %s/%s: %w", ns, name, err)
+		}
+		secret.StringData = nil
+		return ensureSecretWithClient(ctx, kc, ns, secret, true)
+	}
+	return nil
+}
+
+// isServerCertValidForHosts reports whether a PEM certificate chains to ca,
+// has at least margin of validity left and covers every host.
+func isServerCertValidForHosts(certPEM []byte, ca *egress.CA, hosts []string, margin time.Duration) bool {
+	if len(certPEM) == 0 {
+		return false
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return false
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return false
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{
+		Roots:       ca.CertPool(),
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		CurrentTime: time.Now().Add(margin),
+	}); err != nil {
+		return false
+	}
+	for _, h := range hosts {
+		if cert.VerifyHostname(h) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // SetKubeClient updates the Kubernetes API client.
@@ -778,6 +997,12 @@ func (r *Reconciler) applyTemplateDefaults(tpl *v1alpha1.PodTemplateSpec) {
 	if tpl.Storage.StorageClassName == "" && r.defaultStorageClass != "" {
 		tpl.Storage.StorageClassName = r.defaultStorageClass
 	}
+	if tpl.Storage.RootfsSize == "" {
+		tpl.Storage.RootfsSize = r.defaultRootfsSize
+	}
+	if tpl.Storage.WorkspaceSize == "" {
+		tpl.Storage.WorkspaceSize = r.defaultWorkspaceSize
+	}
 	if tpl.Image == "" && r.defaultSandboxImage != "" {
 		tpl.Image = r.defaultSandboxImage
 	}
@@ -842,8 +1067,8 @@ func (r *Reconciler) defaultTemplate(templateID string) v1alpha1.PodTemplateSpec
 		},
 		Storage: v1alpha1.StorageSpec{
 			StorageClassName: sc,
-			RootfsSize:       "10Gi",
-			WorkspaceSize:    "20Gi",
+			RootfsSize:       r.defaultRootfsSize,
+			WorkspaceSize:    r.defaultWorkspaceSize,
 		},
 	}
 }
@@ -989,21 +1214,22 @@ func (r *Reconciler) ReconcileWarmPool(ctx context.Context, poolName string, spe
 	}
 
 	type warmPoolSnapshot struct {
-		tpl               v1alpha1.PodTemplateSpec
-		currentAvail      int32
-		need              int
-		removedEntries    []*WarmPodEntry
-		kc                KubeClient
-		ns                string
-		volumeMode        string
-		transparentEgress bool
-		poddInjectionMode string
-		poddHostPath      string
-		defaultPoddImage  string
-		pullSecrets       []string
-		egressCA          *egress.CA
-		upstreamCAPEM     []byte
-		persisted         bool
+		tpl                 v1alpha1.PodTemplateSpec
+		currentAvail        int32
+		need                int
+		removedEntries      []*WarmPodEntry
+		kc                  KubeClient
+		ns                  string
+		volumeMode          string
+		transparentEgress   bool
+		auditRecorderSecret string
+		poddInjectionMode   string
+		poddHostPath        string
+		defaultPoddImage    string
+		pullSecrets         []string
+		egressCA            *egress.CA
+		upstreamCAPEM       []byte
+		persisted           bool
 	}
 
 	allocateScaleUp := func(count int) ([]string, warmPoolSnapshot) {
@@ -1037,9 +1263,6 @@ func (r *Reconciler) ReconcileWarmPool(ctx context.Context, poolName string, spe
 			}
 			if resolved.MemoryMB > 0 {
 				tpl.Resources.MemoryLimit = fmt.Sprintf("%dMi", resolved.MemoryMB)
-			}
-			if resolved.DiskSizeMB > 0 {
-				tpl.Storage.RootfsSize = fmt.Sprintf("%dMi", resolved.DiskSizeMB)
 			}
 		} else {
 			var ok bool
@@ -1187,21 +1410,22 @@ func (r *Reconciler) ReconcileWarmPool(ctx context.Context, poolName string, spe
 
 		pullSecrets := append([]string{r.templatePullSecret}, r.defaultImagePullSecrets...)
 		return entryIDs, warmPoolSnapshot{
-			tpl:               tpl,
-			currentAvail:      currentAvail,
-			need:              len(entryIDs),
-			removedEntries:    removedEntries,
-			kc:                r.kubeClient,
-			ns:                r.namespace,
-			volumeMode:        r.volumeMode,
-			transparentEgress: r.transparentEgress,
-			poddInjectionMode: r.poddInjectionMode,
-			poddHostPath:      r.poddHostPath,
-			defaultPoddImage:  r.poddInjectorImage,
-			pullSecrets:       pullSecrets,
-			egressCA:          r.egressCA,
-			upstreamCAPEM:     append([]byte(nil), r.egressUpstreamCAPEM...),
-			persisted:         pool.persisted,
+			tpl:                 tpl,
+			currentAvail:        currentAvail,
+			need:                len(entryIDs),
+			removedEntries:      removedEntries,
+			kc:                  r.kubeClient,
+			ns:                  r.namespace,
+			volumeMode:          r.volumeMode,
+			transparentEgress:   r.transparentEgress,
+			auditRecorderSecret: r.auditRecorderSecret,
+			poddInjectionMode:   r.poddInjectionMode,
+			poddHostPath:        r.poddHostPath,
+			defaultPoddImage:    r.poddInjectorImage,
+			pullSecrets:         pullSecrets,
+			egressCA:            r.egressCA,
+			upstreamCAPEM:       append([]byte(nil), r.egressUpstreamCAPEM...),
+			persisted:           pool.persisted,
 		}
 	}
 
@@ -1270,12 +1494,13 @@ func (r *Reconciler) ReconcileWarmPool(ctx context.Context, poolName string, spe
 			Phase:            v1alpha1.PodBoxPhaseRunning,
 		}
 		podManifest := BuildPodManifest(entryID, snap.tpl, warmBoxSpec, dummyStatus, PodBuildOptions{
-			VolumeMode:        snap.volumeMode,
-			ImagePullSecrets:  snap.pullSecrets,
-			TransparentEgress: snap.transparentEgress,
-			PoddInjectionMode: snap.poddInjectionMode,
-			PoddHostPath:      snap.poddHostPath,
-			DefaultPoddImage:  snap.defaultPoddImage,
+			VolumeMode:          snap.volumeMode,
+			ImagePullSecrets:    snap.pullSecrets,
+			TransparentEgress:   snap.transparentEgress,
+			AuditRecorderSecret: snap.auditRecorderSecret,
+			PoddInjectionMode:   snap.poddInjectionMode,
+			PoddHostPath:        snap.poddHostPath,
+			DefaultPoddImage:    snap.defaultPoddImage,
 		})
 		podManifest.Namespace = snap.ns
 		if podManifest.Labels == nil {
@@ -1755,9 +1980,6 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 	}
 	if resolved.MemoryMB > 0 {
 		tpl.Resources.MemoryLimit = fmt.Sprintf("%dMi", resolved.MemoryMB)
-	}
-	if resolved.DiskSizeMB > 0 {
-		tpl.Storage.RootfsSize = fmt.Sprintf("%dMi", resolved.DiskSizeMB)
 	}
 	r.applyTemplateDefaults(&tpl)
 
@@ -2301,14 +2523,15 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 				localStatus.PodName = name
 			}
 			podManifest := BuildPodManifest(name, tpl, spec, localStatus, PodBuildOptions{
-				VolumeMode:        volumeMode,
-				ImagePullSecrets:  pullSecrets,
-				TransparentEgress: transparentEgress,
-				VolumeNFS:         nfsOpts,
-				IsFirecracker:     fc,
-				PoddInjectionMode: poddInjectionMode,
-				PoddHostPath:      poddHostPath,
-				DefaultPoddImage:  defaultPoddImage,
+				VolumeMode:          volumeMode,
+				ImagePullSecrets:    pullSecrets,
+				TransparentEgress:   transparentEgress,
+				AuditRecorderSecret: r.auditRecorderSecret,
+				VolumeNFS:           nfsOpts,
+				IsFirecracker:       fc,
+				PoddInjectionMode:   poddInjectionMode,
+				PoddHostPath:        poddHostPath,
+				DefaultPoddImage:    defaultPoddImage,
 			})
 			podManifest.Namespace = ns
 

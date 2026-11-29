@@ -78,52 +78,58 @@ func defaultEgressImage() string {
 
 func main() {
 	var (
-		namespace            = flag.String("namespace", "cubepod-workloads", "Kubernetes namespace for PodBox workloads")
-		addr                 = flag.String("addr", ":8081", "HTTP server address for health and metrics")
-		syncInterval         = flag.Duration("sync-interval", 5*time.Second, "Reconcile background loop sync interval")
-		kubeAPI              = flag.String("kube-api", "", "Kubernetes API Server URL (empty to auto-detect from in-cluster / env)")
-		kubeToken            = flag.String("kube-token", "", "Kubernetes API Bearer token")
-		storageClass         = flag.String("storage-class", "nfs-storage", "Default StorageClass name")
-		volumeMode           = flag.String("volume-mode", "Filesystem", "Storage volume mode (Block or Filesystem)")
-		runtimeClass         = flag.String("runtime-class", "", "Container runtime class name (empty for standard runc/containerd)")
-		poddImage            = flag.String("podd-image", "ghcr.io/cubeplexai/cubepod-podd:v0.8.1", "Image for podd-installer initContainer")
-		poddInjectionMode    = flag.String("podd-injection-mode", envOrDefault("CUBEPOD_PODD_INJECTION_MODE", controller.PoddInjectionModeInitContainer), "How podd binaries are injected into sandboxes (initContainer or hostPath)")
-		poddHostPath         = flag.String("podd-host-path", envOrDefault("CUBEPOD_PODD_HOST_PATH", controller.DefaultPoddHostPath), "Host directory mounted read-only at /opt/cubepod/bin when --podd-injection-mode=hostPath")
-		sandboxImage         = flag.String("sandbox-image", "ubuntu:24.04", "Default sandbox image")
-		egressImage          = flag.String("egress-image", defaultEgressImage(), "Default cubepod-egress sidecar image when template egress.image is empty")
-		egressExchangeURL    = flag.String("egress-exchange-url", os.Getenv("CUBEPOD_EGRESS_EXCHANGE_URL"), "Default egress secret exchange URL when template egress.exchangeUrl is empty")
-		defaultEgressEnabled = flag.Bool("default-egress-enabled", true, "Enable zero-trust egress sidecar by default on seeded and fallback templates")
-		transparentEgress    = flag.Bool("transparent-egress", true, "Enable transparent nftables/DNS egress interception in sidecars")
-		forkMode             = flag.String("fork-mode", "pvc-clone", "Sandbox fork volume cloning mode (pvc-clone or snapshot)")
-		volumeSnapshotClass  = flag.String("volume-snapshot-class", "", "VolumeSnapshotClassName used when --fork-mode=snapshot")
-		e2bTemplateAPI       = flag.Bool("e2b-template-api", true, "Enable E2B template API feature gate")
-		featureGate          = flag.String("feature-gate", "", "Comma-separated feature gates (e.g. E2BTemplateAPI=true,TransparentEgress=true)")
-		templateBuild        = flag.Bool("template-build", false, "Enable template image build Beta pipeline")
-		buildkitAddr         = flag.String("buildkit-addr", "", "BuildKit daemon gRPC address(es) (comma-separated supported, e.g. tcp://cubepod-buildkit:1234)")
-		buildkitCACert       = flag.String("buildkit-ca-cert", envOrDefault("CUBEPOD_BUILDKIT_TLS_CA_CERT", os.Getenv("CUBEPOD_BUILDKIT_TLS_CA")), "Path to CA certificate PEM verifying buildkitd TLS server")
-		buildkitTLSCert      = flag.String("buildkit-tls-cert", os.Getenv("CUBEPOD_BUILDKIT_TLS_CERT"), "Path to client TLS certificate PEM for buildkitd mTLS")
-		buildkitTLSKey       = flag.String("buildkit-tls-key", os.Getenv("CUBEPOD_BUILDKIT_TLS_KEY"), "Path to client TLS private key PEM for buildkitd mTLS")
-		buildkitTLSServer    = flag.String("buildkit-tls-server-name", os.Getenv("CUBEPOD_BUILDKIT_TLS_SERVER_NAME"), "Optional TLS server name override for buildkitd verification")
-		contextStoreBackend  = flag.String("context-store-backend", envOrDefault("CUBEPOD_CONTEXT_STORE_BACKEND", "local"), "Template build context store backend (local or s3)")
-		s3Endpoint           = flag.String("s3-endpoint", os.Getenv("CUBEPOD_S3_ENDPOINT"), "S3-compatible endpoint URL for context store backend=s3")
-		s3Bucket             = flag.String("s3-bucket", os.Getenv("CUBEPOD_S3_BUCKET"), "S3 bucket name for context store backend=s3")
-		s3Region             = flag.String("s3-region", envOrDefault("CUBEPOD_S3_REGION", "us-east-1"), "S3 region for SigV4 signing")
-		s3Prefix             = flag.String("s3-prefix", os.Getenv("CUBEPOD_S3_PREFIX"), "Optional key prefix inside the S3 context store bucket")
-		s3ForcePathStyle     = flag.Bool("s3-force-path-style", envBoolOrDefault("CUBEPOD_S3_FORCE_PATH_STYLE", false), "Use path-style S3 URLs (required for MinIO/SeaweedFS/R2)")
-		stateDir             = flag.String("state-dir", "", "State directory for template contexts and logs")
-		templateRegistry     = flag.String("template-registry", "", "Target OCI registry URL for built templates")
-		templateRepoPrefix   = flag.String("template-repo-prefix", "cubepod-templates", "Repository prefix under target template registry")
-		templatePushSecret   = flag.String("template-push-secret", "", "Kubernetes dockerconfigjson secret used to push built templates")
-		templatePullSecret   = flag.String("template-pull-secret", "", "Kubernetes imagePullSecret attached to sandbox and probe pods")
-		imagePullSecrets     = flag.String("image-pull-secrets", os.Getenv("CUBEPOD_IMAGE_PULL_SECRETS"), "Comma-separated Kubernetes imagePullSecrets attached to sandbox Pods")
-		templateProbeTimeout = flag.Duration("template-probe-timeout", 120*time.Second, "Timeout for template readyCmd probe")
-		egressCACert         = flag.String("egress-ca-cert", os.Getenv("CUBEPOD_EGRESS_CA_CERT"), "Path to egress mTLS root CA certificate PEM")
-		egressCAKey          = flag.String("egress-ca-key", os.Getenv("CUBEPOD_EGRESS_CA_KEY"), "Path to egress mTLS root CA private key PEM")
-		egressUpstreamCAFile = flag.String("egress-upstream-ca-file", os.Getenv("CUBEPOD_EGRESS_UPSTREAM_CA_FILE"), "Optional path to upstream CA PEM mounted into egress sidecars")
-		volumeNFSService     = flag.String("volume-nfs-service", envOrDefault("CUBEPOD_VOLUME_NFS_SERVICE", "cubepod-volume-nfs"), "Kubernetes Service name for cubepod-volume-nfs")
-		volumeNFSNamespace   = flag.String("volume-nfs-namespace", os.Getenv("CUBEPOD_VOLUME_NFS_NAMESPACE"), "Namespace of the cubepod-volume-nfs Service (defaults to the controller namespace)")
-		volumeNFSLeaseURL    = flag.String("volume-nfs-lease-url", os.Getenv("CUBEPOD_VOLUME_NFS_LEASE_URL"), "Internal lease API URL (not the NFS port)")
-		volumeNFSPort        = flag.Int("volume-nfs-port", 2049, "NFS TCP port advertised to guests and egress exemptions")
+		namespace               = flag.String("namespace", "cubepod-workloads", "Kubernetes namespace for PodBox workloads")
+		addr                    = flag.String("addr", ":8081", "HTTP server address for health and metrics")
+		syncInterval            = flag.Duration("sync-interval", 5*time.Second, "Reconcile background loop sync interval")
+		kubeAPI                 = flag.String("kube-api", "", "Kubernetes API Server URL (empty to auto-detect from in-cluster / env)")
+		kubeToken               = flag.String("kube-token", "", "Kubernetes API Bearer token")
+		storageClass            = flag.String("storage-class", "nfs-storage", "Default StorageClass name")
+		defaultRootfsSize       = flag.String("default-rootfs-size", envOrDefault("CUBEPOD_DEFAULT_ROOTFS_SIZE", "3Gi"), "Default rootfs PVC size for seeded and E2B templates without their own storage block")
+		defaultWorkspaceSize    = flag.String("default-workspace-size", envOrDefault("CUBEPOD_DEFAULT_WORKSPACE_SIZE", "5Gi"), "Default /workspace PVC size for templates without their own storage block")
+		volumeMode              = flag.String("volume-mode", "Filesystem", "Storage volume mode (Block or Filesystem)")
+		runtimeClass            = flag.String("runtime-class", "", "Container runtime class name (empty for standard runc/containerd)")
+		poddImage               = flag.String("podd-image", "ghcr.io/cubeplexai/cubepod-podd:v0.8.1", "Image for podd-installer initContainer")
+		poddInjectionMode       = flag.String("podd-injection-mode", envOrDefault("CUBEPOD_PODD_INJECTION_MODE", controller.PoddInjectionModeInitContainer), "How podd binaries are injected into sandboxes (initContainer or hostPath)")
+		poddHostPath            = flag.String("podd-host-path", envOrDefault("CUBEPOD_PODD_HOST_PATH", controller.DefaultPoddHostPath), "Host directory mounted read-only at /opt/cubepod/bin when --podd-injection-mode=hostPath")
+		sandboxImage            = flag.String("sandbox-image", "ubuntu:24.04", "Default sandbox image")
+		egressImage             = flag.String("egress-image", defaultEgressImage(), "Default cubepod-egress sidecar image when template egress.image is empty")
+		egressExchangeURL       = flag.String("egress-exchange-url", os.Getenv("CUBEPOD_EGRESS_EXCHANGE_URL"), "Default egress secret exchange URL when template egress.exchangeUrl is empty")
+		defaultEgressEnabled    = flag.Bool("default-egress-enabled", true, "Enable zero-trust egress sidecar by default on seeded and fallback templates")
+		transparentEgress       = flag.Bool("transparent-egress", true, "Enable transparent nftables/DNS egress interception in sidecars")
+		forkMode                = flag.String("fork-mode", "pvc-clone", "Sandbox fork volume cloning mode (pvc-clone or snapshot)")
+		volumeSnapshotClass     = flag.String("volume-snapshot-class", "", "VolumeSnapshotClassName used when --fork-mode=snapshot")
+		e2bTemplateAPI          = flag.Bool("e2b-template-api", true, "Enable E2B template API feature gate")
+		featureGate             = flag.String("feature-gate", "", "Comma-separated feature gates (e.g. E2BTemplateAPI=true,TransparentEgress=true)")
+		templateBuild           = flag.Bool("template-build", false, "Enable template image build Beta pipeline")
+		buildkitAddr            = flag.String("buildkit-addr", "", "BuildKit daemon gRPC address(es) (comma-separated supported, e.g. tcp://cubepod-buildkit:1234)")
+		buildkitCACert          = flag.String("buildkit-ca-cert", envOrDefault("CUBEPOD_BUILDKIT_TLS_CA_CERT", os.Getenv("CUBEPOD_BUILDKIT_TLS_CA")), "Path to CA certificate PEM verifying buildkitd TLS server")
+		buildkitTLSCert         = flag.String("buildkit-tls-cert", os.Getenv("CUBEPOD_BUILDKIT_TLS_CERT"), "Path to client TLS certificate PEM for buildkitd mTLS")
+		buildkitTLSKey          = flag.String("buildkit-tls-key", os.Getenv("CUBEPOD_BUILDKIT_TLS_KEY"), "Path to client TLS private key PEM for buildkitd mTLS")
+		buildkitTLSServer       = flag.String("buildkit-tls-server-name", os.Getenv("CUBEPOD_BUILDKIT_TLS_SERVER_NAME"), "Optional TLS server name override for buildkitd verification")
+		contextStoreBackend     = flag.String("context-store-backend", envOrDefault("CUBEPOD_CONTEXT_STORE_BACKEND", "local"), "Template build context store backend (local or s3)")
+		s3Endpoint              = flag.String("s3-endpoint", os.Getenv("CUBEPOD_S3_ENDPOINT"), "S3-compatible endpoint URL for context store backend=s3")
+		s3Bucket                = flag.String("s3-bucket", os.Getenv("CUBEPOD_S3_BUCKET"), "S3 bucket name for context store backend=s3")
+		s3Region                = flag.String("s3-region", envOrDefault("CUBEPOD_S3_REGION", "us-east-1"), "S3 region for SigV4 signing")
+		s3Prefix                = flag.String("s3-prefix", os.Getenv("CUBEPOD_S3_PREFIX"), "Optional key prefix inside the S3 context store bucket")
+		s3ForcePathStyle        = flag.Bool("s3-force-path-style", envBoolOrDefault("CUBEPOD_S3_FORCE_PATH_STYLE", false), "Use path-style S3 URLs (required for MinIO/SeaweedFS/R2)")
+		stateDir                = flag.String("state-dir", "", "State directory for template contexts and logs")
+		templateRegistry        = flag.String("template-registry", "", "Target OCI registry URL for built templates")
+		templateRepoPrefix      = flag.String("template-repo-prefix", "cubepod-templates", "Repository prefix under target template registry")
+		templatePushSecret      = flag.String("template-push-secret", "", "Kubernetes dockerconfigjson secret used to push built templates")
+		templatePullSecret      = flag.String("template-pull-secret", "", "Kubernetes imagePullSecret attached to sandbox and probe pods")
+		imagePullSecrets        = flag.String("image-pull-secrets", os.Getenv("CUBEPOD_IMAGE_PULL_SECRETS"), "Comma-separated Kubernetes imagePullSecrets attached to sandbox Pods")
+		templateProbeTimeout    = flag.Duration("template-probe-timeout", 120*time.Second, "Timeout for template readyCmd probe")
+		egressCACert            = flag.String("egress-ca-cert", os.Getenv("CUBEPOD_EGRESS_CA_CERT"), "Path to egress mTLS root CA certificate PEM")
+		egressCAKey             = flag.String("egress-ca-key", os.Getenv("CUBEPOD_EGRESS_CA_KEY"), "Path to egress mTLS root CA private key PEM")
+		egressCASecretName      = flag.String("egress-ca-secret-name", os.Getenv("CUBEPOD_EGRESS_CA_SECRET_NAME"), "Kubernetes Secret (workload namespace) where the egress root CA is persisted when --egress-ca-cert is not set")
+		egressCASecretNamespace = flag.String("egress-ca-secret-namespace", os.Getenv("CUBEPOD_EGRESS_CA_SECRET_NAMESPACE"), "Namespace of --egress-ca-secret-name (defaults to the workload namespace)")
+		recorderServerHosts     = flag.String("recorder-server-hosts", os.Getenv("CUBEPOD_RECORDER_SERVER_HOSTS"), "Comma-separated DNS names for the traffic recorder server certificate issued by the egress CA (empty to skip)")
+		egressUpstreamCAFile    = flag.String("egress-upstream-ca-file", os.Getenv("CUBEPOD_EGRESS_UPSTREAM_CA_FILE"), "Optional path to upstream CA PEM mounted into egress sidecars")
+		auditRecorderSecret     = flag.String("egress-audit-recorder-secret", os.Getenv("CUBEPOD_EGRESS_AUDIT_RECORDER_SECRET"), "Kubernetes Secret with tls.crt/tls.key/ca.crt mounted into egress sidecars for traffic audit mTLS (empty disables)")
+		volumeNFSService        = flag.String("volume-nfs-service", envOrDefault("CUBEPOD_VOLUME_NFS_SERVICE", "cubepod-volume-nfs"), "Kubernetes Service name for cubepod-volume-nfs")
+		volumeNFSNamespace      = flag.String("volume-nfs-namespace", os.Getenv("CUBEPOD_VOLUME_NFS_NAMESPACE"), "Namespace of the cubepod-volume-nfs Service (defaults to the controller namespace)")
+		volumeNFSLeaseURL       = flag.String("volume-nfs-lease-url", os.Getenv("CUBEPOD_VOLUME_NFS_LEASE_URL"), "Internal lease API URL (not the NFS port)")
+		volumeNFSPort           = flag.Int("volume-nfs-port", 2049, "NFS TCP port advertised to guests and egress exemptions")
 	)
 	flag.Parse()
 
@@ -261,6 +267,7 @@ func main() {
 		controller.WithDefaultEgressExchangeURL(*egressExchangeURL),
 		controller.WithDefaultEgressEnabled(*defaultEgressEnabled),
 		controller.WithTransparentEgress(transparentEgressEnabled),
+		controller.WithAuditRecorderSecret(*auditRecorderSecret),
 		controller.WithForkMode(normalizedForkMode, *volumeSnapshotClass),
 		controller.WithE2BTemplateAPI(e2bAPIEnabled),
 		controller.WithTemplateBuildEnabled(*templateBuild),
@@ -301,6 +308,10 @@ func main() {
 		}
 		opts = append(opts, controller.WithEgressCA(ca))
 	}
+	if *egressCASecretName != "" {
+		opts = append(opts, controller.WithEgressCASecret(*egressCASecretName, *egressCASecretNamespace))
+	}
+	opts = append(opts, controller.WithDefaultVolumeSizes(*defaultRootfsSize, *defaultWorkspaceSize))
 	if *egressUpstreamCAFile != "" {
 		pemBytes, err := os.ReadFile(*egressUpstreamCAFile)
 		if err != nil {
@@ -311,6 +322,21 @@ func main() {
 	}
 
 	reconciler := controller.NewReconciler(opts...)
+	if *egressCASecretName != "" {
+		if err := reconciler.PersistEgressCA(context.Background()); err != nil {
+			slog.Error("failed to persist egress CA", "secret", *egressCASecretName, "err", err)
+			os.Exit(1)
+		}
+	}
+	if *recorderServerHosts != "" {
+		hosts := strings.Split(*recorderServerHosts, ",")
+		for i := range hosts {
+			hosts[i] = strings.TrimSpace(hosts[i])
+		}
+		if err := reconciler.EnsureRecorderServerCert(context.Background(), hosts); err != nil {
+			slog.Warn("failed to ensure recorder server certificate", "err", err)
+		}
+	}
 
 	mgr := controller.NewControllerManager(reconciler, *addr, *syncInterval)
 

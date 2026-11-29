@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -489,7 +490,47 @@ func (s *Server) resolveSandboxSecretsAndNetwork(apiKey, sandboxID string, req *
 		}
 	}
 
+	if err := validateNetworkPolicyAudit(policy); err != nil {
+		return nil, nil, err
+	}
 	return policy, extraEnv, nil
+}
+
+// validateNetworkPolicyAudit validates the CEP-0032 audit, proxy bypass and header op
+// fields on a resolved policy. It runs after E2B rules have been compiled so the
+// operator-supplied values are checked as they will be persisted.
+func validateNetworkPolicyAudit(policy *v1alpha1.NetworkPolicySpec) error {
+	if policy == nil {
+		return nil
+	}
+	if _, err := egress.ValidateHeaderOps(policy.HeaderOps); err != nil {
+		return err
+	}
+	switch policy.SNIHostMismatchPolicy() {
+	case v1alpha1.SNIHostMismatchReject, v1alpha1.SNIHostMismatchAllow, v1alpha1.SNIHostMismatchAudit:
+	default:
+		return errors.New("invalid sniHostMismatch policy: " + policy.SNIHostMismatch)
+	}
+	if policy.TrafficAudit != nil && policy.TrafficAudit.Enabled {
+		ta := policy.TrafficAudit
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(ta.RecorderURL)), "https://") {
+			return errors.New("trafficAudit.recorderUrl must be an https:// URL")
+		}
+		if ta.MaxBodyBytes < 0 || ta.MaxBodyBytes > v1alpha1.MaxAuditMaxBodyBytes {
+			return fmt.Errorf("trafficAudit.maxBodyBytes must be between 0 and %d", v1alpha1.MaxAuditMaxBodyBytes)
+		}
+		switch ta.AuditNonHTTPPolicy() {
+		case "passthrough", "block":
+		default:
+			return errors.New("trafficAudit.nonHttpPolicy must be passthrough or block")
+		}
+		for _, p := range ta.InterceptPorts {
+			if p < 1 || p > 65535 {
+				return fmt.Errorf("trafficAudit.interceptPorts contains invalid port %d", p)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Server) bindSecretTokens(apiKey, sandboxID, host, hdrName, tmpl string) (string, []v1alpha1.SecretRefBinding, error) {

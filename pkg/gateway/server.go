@@ -80,6 +80,7 @@ const (
 	FeatureGateSandboxEventsAndWebhooks = "SandboxEventsAndWebhooks"
 	FeatureGateBlockWorkspaceVolumes    = "BlockWorkspaceVolumes"
 	FeatureGateFirecrackerVolumeNFS     = "FirecrackerVolumeNFS"
+	FeatureGateEgressProxyAudit         = "EgressProxyAudit"
 )
 
 // FeatureGates holds gateway feature gate enablement flags.
@@ -98,6 +99,7 @@ func DefaultFeatureGates() FeatureGates {
 		FeatureGateSandboxEventsAndWebhooks: true,
 		FeatureGateBlockWorkspaceVolumes:    true,
 		FeatureGateFirecrackerVolumeNFS:     true,
+		FeatureGateEgressProxyAudit:         true,
 	}
 }
 

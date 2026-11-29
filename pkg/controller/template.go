@@ -366,42 +366,36 @@ func computeRequestHash(req CreateTemplateRequest) string {
 }
 
 type seededDef struct {
-	name       string
-	names      []string
-	image      string
-	cpu        int32
-	mem        int32
-	rootfsSize string
-	wsSize     string
+	name  string
+	names []string
+	cpu   int32
+	mem   int32
 }
 
+// seededTemplates are registered on first start when no PodTemplate with that
+// name exists yet. All of them resolve to defaultSandboxImage (Helm
+// runtime.defaultSandboxImage); the names and E2B aliases are kept for
+// compatibility so existing clients that ask for "base" or "ubuntu:24.04" keep
+// working after the operator swaps the image. A seeded PodTemplate that already
+// exists in the cluster is never overwritten.
 var seededTemplates = []seededDef{
 	{
-		name:       "cubeplex-ubuntu24-desktop",
-		names:      []string{"cubeplex-ubuntu24-desktop", "base", "code-interpreter", "code-interpreter-v1", "python"},
-		image:      "cubeplex-ubuntu24-desktop:latest",
-		cpu:        2,
-		mem:        2048,
-		rootfsSize: "10Gi",
-		wsSize:     "20Gi",
+		name:  "cubeplex-ubuntu24-desktop",
+		names: []string{"cubeplex-ubuntu24-desktop", "base", "code-interpreter", "code-interpreter-v1", "python"},
+		cpu:   2,
+		mem:   2048,
 	},
 	{
-		name:       "ubuntu-24-04",
-		names:      []string{"ubuntu:24.04"},
-		image:      "ubuntu:24.04",
-		cpu:        2,
-		mem:        2048,
-		rootfsSize: "10Gi",
-		wsSize:     "20Gi",
+		name:  "ubuntu-24-04",
+		names: []string{"ubuntu:24.04"},
+		cpu:   2,
+		mem:   2048,
 	},
 	{
-		name:       "debian-12",
-		names:      []string{"debian:12"},
-		image:      "debian:12",
-		cpu:        2,
-		mem:        2048,
-		rootfsSize: "10Gi",
-		wsSize:     "20Gi",
+		name:  "debian-12",
+		names: []string{"debian:12"},
+		cpu:   2,
+		mem:   2048,
 	},
 }
 
@@ -431,22 +425,28 @@ func (r *Reconciler) EnsureSeededTemplates(ctx context.Context) error {
 	defer r.mu.Unlock()
 
 	if r.kubeClient != nil {
-		if list, err := r.kubeClient.ListPodTemplates(ctx, r.namespace); err == nil {
-			for _, tpl := range list {
-				cp := tpl
-				r.templateObjects[tpl.Metadata.Name] = &cp
-				_ = r.indexTemplateLocked(&cp)
-				r.templates[tpl.Metadata.Name] = tpl.Spec
-			}
+		list, err := r.kubeClient.ListPodTemplates(ctx, r.namespace)
+		if err != nil {
+			return fmt.Errorf("list pod templates for seeding: %w", err)
+		}
+		for _, tpl := range list {
+			cp := tpl
+			r.templateObjects[tpl.Metadata.Name] = &cp
+			_ = r.indexTemplateLocked(&cp)
+			r.templates[tpl.Metadata.Name] = tpl.Spec
 		}
 	}
 
 	for _, s := range seededTemplates {
+		seededImage := r.defaultSandboxImage
+		if seededImage == "" {
+			seededImage = "ubuntu:24.04"
+		}
 		if existing, exists := r.templateObjects[s.name]; exists {
 			if existing.Status.TemplateID == "" && existing.Status.BuildStatus == "" && existing.Status.ReadyImage == "" {
 				readyImg := existing.Spec.Image
 				if readyImg == "" {
-					readyImg = s.image
+					readyImg = seededImage
 				}
 				existing.Status = v1alpha1.PodTemplateStatus{
 					TemplateID:    "tpl_" + Slugify(s.name),
@@ -480,7 +480,7 @@ func (r *Reconciler) EnsureSeededTemplates(ctx context.Context) error {
 			Spec: v1alpha1.PodTemplateSpec{
 				Egress:           egressCfg,
 				RuntimeClassName: r.defaultRuntimeClass,
-				Image:            s.image,
+				Image:            seededImage,
 				PoddImage:        r.poddInjectorImage,
 				Names:            s.names,
 				CPUCount:         s.cpu,
@@ -494,21 +494,25 @@ func (r *Reconciler) EnsureSeededTemplates(ctx context.Context) error {
 				},
 				Storage: v1alpha1.StorageSpec{
 					StorageClassName: r.defaultStorageClass,
-					RootfsSize:       s.rootfsSize,
-					WorkspaceSize:    s.wsSize,
+					// Cluster-level sizes win over the per-seed placeholders so a
+					// small test cluster can host more than one sandbox per VG.
+					RootfsSize:    r.defaultRootfsSize,
+					WorkspaceSize: r.defaultWorkspaceSize,
 				},
 			},
 			Status: v1alpha1.PodTemplateStatus{
 				TemplateID:    "tpl_" + Slugify(s.name),
 				ReadyBuildID:  "bld_seeded",
-				ReadyImage:    s.image,
+				ReadyImage:    seededImage,
 				LatestBuildID: "bld_seeded",
 				BuildStatus:   v1alpha1.BuildStatusReady,
 			},
 		}
 
 		if r.kubeClient != nil {
-			_ = createPodTemplateWithStatus(ctx, r.kubeClient, r.namespace, &tpl)
+			if err := createPodTemplateWithStatus(ctx, r.kubeClient, r.namespace, &tpl); err != nil {
+				return fmt.Errorf("create seeded pod template %s: %w", s.name, err)
+			}
 		}
 		r.templateObjects[s.name] = &tpl
 		_ = r.indexTemplateLocked(&tpl)
@@ -634,7 +638,7 @@ func (r *Reconciler) resolveTemplateLocked(templateID string) (*ResolvedTemplate
 				tplSpec.Storage.RootfsSize = fmt.Sprintf("%dMi", disk)
 			}
 			if tplSpec.Storage.WorkspaceSize == "" {
-				tplSpec.Storage.WorkspaceSize = "20Gi"
+				tplSpec.Storage.WorkspaceSize = r.defaultWorkspaceSize
 			}
 			if tplSpec.PoddImage == "" && r.poddInjectorImage != "" {
 				tplSpec.PoddImage = r.poddInjectorImage
@@ -1028,7 +1032,7 @@ func (r *Reconciler) CreateTemplate(ctx context.Context, req CreateTemplateReque
 		existingObj.Spec.Resources = resources
 		existingObj.Spec.Storage.StorageClassName = r.defaultStorageClass
 		existingObj.Spec.Storage.RootfsSize = fmt.Sprintf("%dMi", disk)
-		existingObj.Spec.Storage.WorkspaceSize = "20Gi"
+		existingObj.Spec.Storage.WorkspaceSize = r.defaultWorkspaceSize
 
 		if existingObj.Status.CreatedAt == "" {
 			existingObj.Status.CreatedAt = now
@@ -1100,7 +1104,7 @@ func (r *Reconciler) CreateTemplate(ctx context.Context, req CreateTemplateReque
 			Storage: v1alpha1.StorageSpec{
 				StorageClassName: r.defaultStorageClass,
 				RootfsSize:       fmt.Sprintf("%dMi", disk),
-				WorkspaceSize:    "20Gi",
+				WorkspaceSize:    r.defaultWorkspaceSize,
 			},
 		},
 		Status: v1alpha1.PodTemplateStatus{
