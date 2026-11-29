@@ -93,20 +93,11 @@ tag. Never move or overwrite an existing tag; cut the next `-fork.<n>`.
 ## Retracting a broken release
 
 Only while nobody outside the fork depends on the tag (early fork builds, or a
-chart/image that is wrong enough to break installs):
-
-```bash
-gh release delete v0.8.1-fork.1 --repo <owner>/cubepod --cleanup-tag --yes
-for p in podd controller gateway egress sandbox desktop; do
-  id=$(gh api "/users/<owner>/packages/container/cubepod-${p}/versions" \
-       --jq ".[] | select(.metadata.container.tags[]? == \"v0.8.1-fork.1\") | .id")
-  [[ -n "$id" ]] && gh api -X DELETE "/users/<owner>/packages/container/cubepod-${p}/versions/${id}"
-done
-```
-
-GHCR version deletion needs `delete:packages` scope; the package page
-(`https://github.com/users/<owner>/packages/container/cubepod-<name>/settings`)
-also works. Once a tag has consumers, do not retract it — release the next
+chart/image that is wrong enough to break installs). Actions → **Retract
+release** → Run workflow → enter the tag. It deletes the GitHub Release and
+the tag's versions of the six `cubepod-*` images plus `charts/cubepod` from
+GHCR; the git tag is left in place (delete it by hand if it should never be
+fetched again). Once a tag has consumers, do not retract it — release the next
 `-fork.<n>` instead.
 
 ## How versions are injected

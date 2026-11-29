@@ -1,0 +1,52 @@
+name: Retract release
+
+# Deletes a retracted fork release's GitHub Release and its container image
+# versions (the six cubepod-* images and the charts/cubepod Helm chart) from
+# GHCR. Tags are left in place so git history stays intact; delete the tag by
+# hand if it should never be fetched again.
+#
+# Use only for early fork builds nobody outside the fork depends on. Once a
+# tag has consumers, cut the next -fork.<n> instead.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Fork tag to retract (e.g. v0.8.1-fork.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  retract:
+    name: Delete release and image versions
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - name: Delete GitHub Release
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+            echo "deleted release $TAG"
+          else
+            echo "no release for $TAG"
+          fi
+
+      - name: Delete container versions
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          for pkg in cubepod-podd cubepod-controller cubepod-gateway cubepod-egress cubepod-sandbox cubepod-desktop "cubepod%2Fcharts"; do
+            versions=$(gh api "/users/${OWNER}/packages/container/${pkg}/versions" --paginate 2>/dev/null || echo '[]')
+            for id in $(echo "$versions" | jq -r --arg tag "$TAG" '.[] | select((.metadata.container.tags // []) | index($tag)) | .id'); do
+              gh api -X DELETE "/users/${OWNER}/packages/container/${pkg}/versions/${id}"
+              echo "deleted ${pkg} version ${id} (${TAG})"
+            done
+          done
