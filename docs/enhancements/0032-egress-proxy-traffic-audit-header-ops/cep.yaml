@@ -1,0 +1,38 @@
+title: "Egress Upstream Proxy, Full HTTP(S) Traffic Audit, and Header Operations"
+cep-number: "0032"
+authors:
+  - "@cubepod-maintainers"
+owning-area: "egress"
+participating-areas:
+  - "controller"
+  - "gateway"
+  - "sdk"
+status: "implementable"
+creation-date: "2026-11-29"
+last-updated: "2026-11-29"
+reviewers:
+  - "@xfgong"
+approvers:
+  - "@xfgong"
+stage: "alpha"
+latest-milestone: "vNEXT"
+milestone:
+  alpha: "vNEXT"
+  beta: "v0.10.0"
+  stable: "v1.0.0"
+feature-gates:
+  - name: "EgressProxyAudit"
+    components:
+      - "cubepod-egress"
+      - "cubepod-controller"
+      - "cubepod-gateway"
+disable-supported: true
+metrics:
+  - "cubepod_egress_traffic_log_records_total"
+  - "cubepod_egress_traffic_log_queue_drops_total"
+  - "cubepod_egress_traffic_log_emit_errors_total"
+  - "cubepod_egress_proxy_dials_total"
+  - "cubepod_egress_header_ops_applied_total"
+  - "cubepod_egress_audit_non_http_total"
+  - "cubepod_egress_sni_host_mismatch_total"
+  - "cubepod_egress_streaming_exempt_total"

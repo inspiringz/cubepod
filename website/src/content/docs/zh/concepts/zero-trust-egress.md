@@ -87,6 +87,20 @@ flowchart LR
 
 边车还在 **`:19090`** 暴露 `/metrics`（Prometheus）与 `/healthz` 探针端口。
 
+## 7. 模板级网络策略 *（vNEXT 新增）*
+
+`PodTemplate.spec.networkPolicy` 为基于该模板创建的每个 sandbox 提供运维级默认策略：`upstreamProxy` / `proxyBypassHosts`、`headerOps`、`trafficAudit` 与 `sniHostMismatch`。这样全局代理与全局审计只需配置一次，无需在每次 `POST /sandboxes` 时传完整策略。
+
+当 sandbox 请求自带 `networkPolicy` 时，会在模板策略之上合并：
+
+- 标量（`defaultAction`、`upstreamProxy`、`sniHostMismatch`）— 请求非空时优先。
+- 列表（`allowHosts`、`denyHosts`、`egress`、`proxyBypassHosts`）— 请求非空时整体替换。
+- `headerOps` / `headerTransforms` — 请求条目**追加**到模板之后，模板级 UA 改写不会被单个 sandbox 移除；后执行的 op 生效。
+- `trafficAudit` — 请求字段非空时优先；`enabled` 具有粘性（请求无法关闭模板级审计）。
+- `secretBindings` / `secretRefBindings` — **永不**继承，始终按 API key 从请求解析。
+
+合并后的策略会写入 `PodBox` 并在 `POST /sandboxes` 响应中返回。从带 `networkPolicy` 的模板创建的 sandbox 不会认领 warm-pool 备用实例。参见 [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/)。
+
 ## 下一步
 
 - 在 **[CRD 参考](/zh/reference/crds/)** 中查看 `networkPolicy` 与 `secretBindings` 完整字段。

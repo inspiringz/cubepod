@@ -87,6 +87,20 @@ To support horizontally scaled `cubepod-gateway` deployments (`gateway.replicaCo
 
 Prometheus metrics and liveness probes are exposed by `cubepod-egress` on **`:19090`** (`/metrics` and `/healthz`).
 
+## 7. Template-Level Network Policy *(Added in vNEXT)*
+
+`PodTemplate.spec.networkPolicy` carries an operator-level default for every sandbox created from that template: `upstreamProxy` / `proxyBypassHosts`, `headerOps`, `trafficAudit` and `sniHostMismatch`. This lets you configure a global proxy and global audit once instead of passing the full policy on every `POST /sandboxes`.
+
+When a sandbox request carries its own `networkPolicy`, it is merged on top of the template:
+
+- Scalars (`defaultAction`, `upstreamProxy`, `sniHostMismatch`) — request wins when non-empty.
+- Lists (`allowHosts`, `denyHosts`, `egress`, `proxyBypassHosts`) — request replaces when non-empty.
+- `headerOps` / `headerTransforms` — request entries are **appended** to the template's, so a template-level UA rewrite cannot be dropped by a single sandbox; later ops win.
+- `trafficAudit` — request fields win when set; `enabled` is sticky (a request cannot disable a template-level audit).
+- `secretBindings` / `secretRefBindings` — **never** inherited; always resolved per API key from the request.
+
+The merged policy is stored on the `PodBox` and returned in the `POST /sandboxes` response. Sandboxes created from a template with a `networkPolicy` do not claim warm-pool standbys. See [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/).
+
 ## Next Steps
 
 - Review `networkPolicy` and `secretBindings` schemas in **[CRD Reference](/reference/crds/)**.

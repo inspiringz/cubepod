@@ -5,6 +5,23 @@ description: 配置支持硬件虚拟化的 containerd、Kata RuntimeClass，以
 
 在 Kubernetes 生产集群中，CubePod 将每个沙箱运行在独立的 Kata Containers MicroVM 中，并挂载两块 CSI 裸块（`volumeMode: Block`）PVC（`/dev/cubepod-rootfs` 与 `/dev/cubepod-workspace`）。硬件级虚拟化为不受信任的 Agent 负载提供了内核、挂载命名空间和设备边界隔离，而精简置备裸块存储则支持快速快照克隆（`POST /sandboxes/{id}/fork`）以及跨暂停/恢复周期持久保留 OverlayFS 状态。
 
+## 快速路径：k3s + kata-deploy + OpenEBS LVM（单节点）
+
+*vNEXT 新增*
+
+如果你是从一台裸机（或虚拟机）开始，想直接得到 CubePod 实测验证过的参考环境，使用 `deploy/k8s/north/` 下的脚本套件。它会安装 k3s、通过官方 `kata-deploy` chart 安装 Kata Containers（自动在 containerd 注册所有 Kata handler 并带上 `privileged_without_host_devices = true`，因此**不需要**下面第一步的手工配置）、在专用磁盘上部署 OpenEBS LVM-LocalPV，最后安装 CubePod：
+
+```bash
+sudo CUBEPOD_DISK=/dev/sdb CUBEPOD_SETUP_VG=1 bash deploy/k8s/north/00-preflight.sh
+sudo bash deploy/k8s/north/01-install-k3s.sh && export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+sudo bash deploy/k8s/north/02-install-kata.sh
+sudo bash deploy/k8s/north/03-install-openebs-lvm.sh
+sudo CUBEPOD_NODE_SSH="$USER@<node-ip>" bash deploy/k8s/north/04-install-cubepod.sh
+sudo bash deploy/k8s/north/05-verify.sh   # 23 项检查：RuntimeClass → Block PVC → pivot_root → egress → MITM → headerOps
+```
+
+所有参数、验证清单以及脚本已经处理掉的环境坑（上游 DNS 对 EDNS0 返回 malformed、宿主机 `search` 域泄漏进 Pod、Kata 下 UDP DNS 的 conntrack 问题），都在 [`deploy/k8s/north/README.md`](https://github.com/cubeplexai/cubepod/tree/main/deploy/k8s/north)。本页余下部分深入讲解各组件，并覆盖手工安装 Kata 与 Longhorn V2 存储后端的替代方案。
+
 ## 第一步：配置支持 Kata 与块设备的 `containerd`
 
 运行沙箱的每个工作节点都必须具备 KVM 支持（`/dev/kvm` 且 CPU 开启 `vmx` 或 `svm`），并安装 `containerd`、`containerd-shim-kata-v2` 与 `kata-runtime`。

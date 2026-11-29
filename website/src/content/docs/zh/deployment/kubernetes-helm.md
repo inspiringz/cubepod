@@ -11,6 +11,7 @@ description: 使用 Helm Chart 在 Kubernetes 集群中部署 CubePod Operator�
 
 - 已配置可用集群并安装 `kubectl` 与 `helm`（`v3+`）。
 - 如运行生产级 MicroVM 沙箱，节点需提前配置 [Kata Containers 运行时与裸块 CSI 存储](/zh/deployment/kata-and-block-storage/)（例如 Longhorn V2 SPDK `longhorn-v2-block-thin` 或 OpenEBS LVM-LocalPV `cubepod-lvm-block`）。
+- 从裸机开始？`deploy/k8s/north/` 脚本套件可一键安装 k3s、Kata、OpenEBS LVM 并部署 CubePod，参见[快速路径](/zh/deployment/kata-and-block-storage/#快速路径k3s--kata-deploy--openebs-lvm单节点)。
 
 ## 快速安装
 
@@ -92,17 +93,17 @@ runtime:
   runtimeClassName: kata-qemu
   defaultTemplate: cubeplex-ubuntu24-desktop
   poddInjectorImage: ghcr.io/cubeplexai/cubepod-podd:v0.8.1
-  defaultSandboxImage: ghcr.io/cubeplexai/cubeplex-sandbox:v0.4.0
+  defaultSandboxImage: ghcr.io/cubeplexai/cubepod-sandbox:v0.8.1
 
 storage:
   storageClassName: longhorn-v2-block-thin
   volumeMode: Block
-  rootfsSize: "10Gi"
-  workspaceSize: "20Gi"
+  rootfsSize: "3Gi"
+  workspaceSize: "5Gi"
 
 warmPool:
   enabled: true
-  replicas: 3
+  replicas: 1
 
 egress:
   enabled: true
@@ -126,10 +127,12 @@ helm upgrade --install cubepod ./deploy/helm/cubepod \
 ### 关键运行时与存储默认配置
 
 - **运行时注入（`runtime.poddInjectorImage`、`runtime.poddInjectionMode`、`runtime.poddHostPath`）**：默认为 `ghcr.io/cubeplexai/cubepod-podd:v0.8.1` 与 `runtime.poddInjectionMode: initContainer`，每个沙箱 Pod 通过 `initContainer` 将 `podd-init` 与 `podd` 拷贝至共享 `emptyDir`（`/opt/cubepod/bin`），保持基础业务镜像纯净。*v0.8.1 新增*：设置 `runtime.poddInjectionMode: hostPath` 可部署 `cubepod-podd-agent` DaemonSet，并将宿主机 `runtime.poddHostPath`（默认 `/var/lib/cubepod/bin/active`）以只读方式挂载到 `/opt/cubepod/bin`，彻底消除每个 Pod 的 `initContainer` 启动开销（当 `PodTemplate` 显式覆盖自定义 `poddImage` 时自动回退为 `initContainer` 模式）。
+- **默认 sandbox 镜像（`runtime.defaultSandboxImage`）**：*vNEXT 变更*。所有 seeded `PodTemplate`（`cubeplex-ubuntu24-desktop`、`ubuntu-24-04`、`debian-12` 及其 E2B 别名）现在统一解析为这一个值，不再各自硬编码镜像，修改该值即可一次切换全部 seeded 模板。集群中已存在的 seeded 模板不会被覆盖，需 patch 其 `spec.image` 完成迁移。自定义镜像须为 `linux/amd64`，包含 `bash`、`ca-certificates`、`e2fsprogs`、`util-linux`，且不能依赖 systemd 作为 PID 1（podd 会接管）。参考构建见 `images/sandbox/Dockerfile`。
 - **私有仓库凭证（`global.imagePullSecrets`、`runtime.templatePullSecret`）**：自 `v0.5.2` 起支持，统一为控制面 Pod（`controller`、`gateway`、`buildkit`）与工作负载沙箱 Pod 注入镜像拉取凭证（即使关闭 `templateBuild.enabled` 也生效）。
-- **Egress CA 与状态持久化（`egress.caSecretName`、`gateway.persistence`）**：自 `v0.5.2` 起支持，可挂载持久化根 CA Secret 至控制面，并为 Gateway 持久化 `stateDir`（`CUBEPOD_STATE`）以保存模板目录、E2B Secrets 与生命周期事件/Webhook 状态。
-- **双裸块 PVC（`storage.*`）**：默认 `storageClassName: longhorn-v2-block-thin`、`volumeMode: Block`、`rootfsSize: "10Gi"`、`workspaceSize: "20Gi"`。
-- **WarmPool 预热池（`warmPool.*`）**：默认启用并维持 `3` 个预热副本，确保 `POST /sandboxes` 可亚秒级认领已就绪的 MicroVM。
+- **Egress CA 与状态持久化（`egress.caSecretName`、`gateway.persistence`）**：自 `v0.5.2` 起支持。*vNEXT 变更*：`egress.caSecretName`（默认 `cubepod-egress-ca`）现在表示通过 Kubernetes API **持久化 egress 根 CA** 的 Secret：Secret 已存在则加载其 CA，否则由 Gateway 生成并一次性写入，因此所有副本与重启都收敛到同一个 CA，无需运维自行签发证书。用户自建的 `ca.crt`/`ca.key` Secret 保持兼容。`gateway.persistence` 可为 Gateway 持久化 `stateDir`（`CUBEPOD_STATE`）以保存模板目录、E2B Secrets 与生命周期事件/Webhook 状态。
+- **流量记录器证书（`egress.recorder.serverHosts`）**（*vNEXT 新增*）：逗号分隔的 DNS 名称，Gateway 基于根 egress CA 为其签发服务端证书并写入 `<egress.caSecretName>-recorder`（`ca.crt`、`tls.crt`、`tls.key`）。将该 Secret 挂载到 recorder，recorder 需信任 `ca.crt` 以校验客户端证书。egress sidecar 使用自身的 sandbox 证书（同一 CA，CN = sandbox ID）进行认证，因此 `egress.auditRecorderSecret` 为可选，仅在需要独立客户端身份时使用。
+- **双裸块 PVC（`storage.*`）**：默认 `storageClassName: longhorn-v2-block-thin`、`volumeMode: Block`、`rootfsSize: "3Gi"`、`workspaceSize: "5Gi"`。*vNEXT 变更*：`rootfsSize` / `workspaceSize` 现已接线到 `--default-rootfs-size` / `--default-workspace-size`（此前 chart 并未使用这两个值，seeded 模板硬编码为 10Gi/20Gi），默认值下调为 3Gi/5Gi。`PodTemplate` 若自行设置 `spec.storage.*` 则保留其值；E2B 构建将 `diskSizeMB` 映射为 rootfs 大小。
+- **WarmPool 预热池（`warmPool.*`）**：默认启用并维持 `1` 个预热副本，确保 `POST /sandboxes` 可亚秒级认领已就绪的 MicroVM。*vNEXT 变更*：默认值由 `3` 下调为 `1`，避免小型集群被备用实例占满。
 - **Gateway PodDisruptionBudget（`gateway.podDisruptionBudget.*`）** *(v0.6.0 新增)*：当 `gateway.podDisruptionBudget.enabled` 为 `null`（默认值）且 `gateway.replicaCount > 1` 时，`pdb.yaml` 会自动创建 `PodDisruptionBudget`（默认 `minAvailable: 1`，也可显式配置 `maxUnavailable`）。
 - **Zero-Trust 出站代理（`egress.*`）** *(v0.6.0 变更)*：默认启用（`egress.enabled: true`、`egress.transparent: true`），为沙箱注入监听 `:18080` 的 `cubepod-egress` 边车容器（`egress.image.*`），并通过 `egress.exchangeUrl` 按单沙箱 mTLS 置换 `cpodref_` 占位符。仅当 `egress.transparent` 与 `featureGates.transparentEgress` 均为 `true` 时，才启用 `TransparentEgress`（`CUBEPOD_TRANSPARENT=1` + `NET_ADMIN`）。详情请参阅[零信任出站代理与密钥隔离](/zh/concepts/zero-trust-egress/)。
 - **E2B 密钥 HA 存储（`secrets.*`）** *(v0.6.0 新增)*：配置 `CUBEPOD_SECRETS_BACKEND`（默认 `"k8s"`，使用 `KubeSecretBackend` 实现多副本 HA；或 `"file"` 配合 `secrets.dir`；或 `"disabled"`）及加密密钥引用（`secrets.existingSecret`、内联 `secrets.encryptionKey` 或旧版回退 `gateway.secretsKeySecret`）。

@@ -5,6 +5,23 @@ description: Configure containerd and Kata RuntimeClasses alongside Longhorn V2 
 
 In production Kubernetes clusters, CubePod runs each sandbox inside a dedicated Kata Containers microVM backed by two CSI raw `Block` PVCs (`/dev/cubepod-rootfs` and `/dev/cubepod-workspace`). Hardware virtualization ensures kernel, mount-namespace, and device isolation for untrusted agent workloads, while thin raw block storage unlocks fast snapshot cloning (`POST /sandboxes/{id}/fork`) and persistent OverlayFS state across pause/resume cycles.
 
+## Quick Path: k3s + kata-deploy + OpenEBS LVM (Single Node)
+
+*Added in vNEXT*
+
+If you are starting from a bare machine (or VM) and want the reference setup that CubePod is tested against, use the scripted profile under `deploy/k8s/north/`. It installs k3s, Kata Containers via the official `kata-deploy` chart (which registers every Kata handler in containerd with `privileged_without_host_devices = true`, so Step 1 below is not needed), OpenEBS LVM-LocalPV on a dedicated disk, and CubePod itself:
+
+```bash
+sudo CUBEPOD_DISK=/dev/sdb CUBEPOD_SETUP_VG=1 bash deploy/k8s/north/00-preflight.sh
+sudo bash deploy/k8s/north/01-install-k3s.sh && export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+sudo bash deploy/k8s/north/02-install-kata.sh
+sudo bash deploy/k8s/north/03-install-openebs-lvm.sh
+sudo CUBEPOD_NODE_SSH="$USER@<node-ip>" bash deploy/k8s/north/04-install-cubepod.sh
+sudo bash deploy/k8s/north/05-verify.sh   # 23 checks: RuntimeClass → Block PVC → pivot_root → egress → MITM → headerOps
+```
+
+See [`deploy/k8s/north/README.md`](https://github.com/cubeplexai/cubepod/tree/main/deploy/k8s/north) for every flag, the verification checklist, and the environment pitfalls the scripts already handle (EDNS0-broken upstream DNS, host `search` domains leaking into the pod, Kata UDP conntrack for DNS). The rest of this page explains the individual components in depth and covers the alternative manual Kata setup and Longhorn V2 storage backend.
+
 ## Step 1: Configure `containerd` for Kata + Block Devices
 
 Every worker node running sandboxes needs KVM support (`/dev/kvm` with `vmx` or `svm`), `containerd`, `containerd-shim-kata-v2`, and `kata-runtime`.

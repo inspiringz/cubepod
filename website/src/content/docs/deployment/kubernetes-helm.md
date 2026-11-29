@@ -11,6 +11,7 @@ For the exhaustive key-by-key schema generated directly from `deploy/helm/cubepo
 
 - Kubernetes cluster with `kubectl` and `helm` (`v3+`) configured.
 - A [Kata Containers runtime and CSI block storage](/deployment/kata-and-block-storage/) provisioner (such as Longhorn V2 SPDK `longhorn-v2-block-thin` or OpenEBS LVM-LocalPV `cubepod-lvm-block`) if running in production microVM mode.
+- Starting from a bare node? The scripted `deploy/k8s/north/` profile installs k3s, Kata and OpenEBS LVM and then CubePod end-to-end; see the [Quick Path](/deployment/kata-and-block-storage/#quick-path-k3s-kata-deploy-openebs-lvm-single-node).
 
 ## Quick Install
 
@@ -92,17 +93,17 @@ runtime:
   runtimeClassName: kata-qemu
   defaultTemplate: cubeplex-ubuntu24-desktop
   poddInjectorImage: ghcr.io/cubeplexai/cubepod-podd:v0.8.1
-  defaultSandboxImage: ghcr.io/cubeplexai/cubeplex-sandbox:v0.4.0
+  defaultSandboxImage: ghcr.io/cubeplexai/cubepod-sandbox:v0.8.1
 
 storage:
   storageClassName: longhorn-v2-block-thin
   volumeMode: Block
-  rootfsSize: "10Gi"
-  workspaceSize: "20Gi"
+  rootfsSize: "3Gi"
+  workspaceSize: "5Gi"
 
 warmPool:
   enabled: true
-  replicas: 3
+  replicas: 1
 
 egress:
   enabled: true
@@ -126,10 +127,12 @@ helm upgrade --install cubepod ./deploy/helm/cubepod \
 ### Key Runtime & Storage Defaults
 
 - **Runtime injection (`runtime.poddInjectorImage`, `runtime.poddInjectionMode`, `runtime.poddHostPath`)**: Defaults to `ghcr.io/cubeplexai/cubepod-podd:v0.8.1` with `runtime.poddInjectionMode: initContainer`, where each sandbox pod uses an `initContainer` to copy `podd-init` and `podd` into an `emptyDir` mounted at `/opt/cubepod/bin` so user images remain clean. *Added in v0.8.1*: set `runtime.poddInjectionMode: hostPath` to deploy the `cubepod-podd-agent` DaemonSet and mount `runtime.poddHostPath` (default `/var/lib/cubepod/bin/active`) read-only at `/opt/cubepod/bin`, eliminating per-pod `initContainer` startup overhead while automatically falling back to `initContainer` when a `PodTemplate` overrides a custom `poddImage`.
+- **Default sandbox image (`runtime.defaultSandboxImage`)**: *Changed in vNEXT*. Every seeded `PodTemplate` (`cubeplex-ubuntu24-desktop`, `ubuntu-24-04`, `debian-12` and their E2B aliases) now resolves to this single value instead of three hard-coded images, so swapping it re-points all seeded templates at once. Seeded templates already present in the cluster are not overwritten; patch their `spec.image` to migrate. A custom image must be `linux/amd64`, ship `bash`, `ca-certificates`, `e2fsprogs` and `util-linux`, and must not rely on systemd as PID 1 (podd takes over). See `images/sandbox/Dockerfile` for the reference build.
 - **Registry pull secrets (`global.imagePullSecrets`, `runtime.templatePullSecret`)**: Added in `v0.5.2`. Attaches private registry pull secrets to control-plane pods (`controller`, `gateway`, `buildkit`) and sandbox pods even when `templateBuild.enabled` is `false`.
-- **Egress CA & state persistence (`egress.caSecretName`, `gateway.persistence`)**: Added in `v0.5.2`. Mounts a persistent root CA secret into both controller and gateway and optionally persists Gateway `stateDir` (`CUBEPOD_STATE`) for templates, E2B secrets, and webhooks.
-- **Dual block PVCs (`storage.*`)**: Defaults to `storageClassName: longhorn-v2-block-thin`, `volumeMode: Block`, `rootfsSize: "10Gi"`, and `workspaceSize: "20Gi"`.
-- **WarmPool (`warmPool.*`)**: Enabled by default with `3` pre-warmed replicas so `POST /sandboxes` can claim an already-running microVM sub-second.
+- **Egress CA & state persistence (`egress.caSecretName`, `gateway.persistence`)**: Added in `v0.5.2`. *Changed in vNEXT*: `egress.caSecretName` (default `cubepod-egress-ca`) now names the Secret where the egress root CA is **persisted through the Kubernetes API**: when the Secret exists its CA is loaded, otherwise the gateway mints one and writes it once, so every replica and restart converges on the same CA without any operator-managed certificate. A user-managed Secret with `ca.crt`/`ca.key` keeps working unchanged. `gateway.persistence` optionally persists Gateway `stateDir` (`CUBEPOD_STATE`) for templates, E2B secrets, and webhooks.
+- **Traffic recorder certificate (`egress.recorder.serverHosts`)** *(Added in vNEXT)*: Comma-separated DNS names for which the gateway issues a server certificate from the egress root CA into `<egress.caSecretName>-recorder` (`ca.crt`, `tls.crt`, `tls.key`). Mount that Secret into the recorder; the recorder must trust `ca.crt` for client certificates. Egress sidecars authenticate with their own sandbox certificate (same CA, CN = sandbox ID), so `egress.auditRecorderSecret` is optional and only needed for a dedicated client identity.
+- **Dual block PVCs (`storage.*`)**: Defaults to `storageClassName: longhorn-v2-block-thin`, `volumeMode: Block`, `rootfsSize: "3Gi"`, and `workspaceSize: "5Gi"`. *Changed in vNEXT*: `rootfsSize` / `workspaceSize` are now wired to `--default-rootfs-size` / `--default-workspace-size` (previously the chart did not consume them and seeded templates were hard-coded to 10Gi/20Gi) and the defaults were lowered to 3Gi/5Gi. A `PodTemplate` that sets its own `spec.storage.*` keeps those values; E2B builds map `diskSizeMB` to the rootfs size.
+- **WarmPool (`warmPool.*`)**: Enabled by default with `1` pre-warmed replica so `POST /sandboxes` can claim an already-running microVM sub-second. *Changed in vNEXT*: default lowered from `3` to `1` so a small cluster is not exhausted by standbys.
 - **Gateway PodDisruptionBudget (`gateway.podDisruptionBudget.*`)** *(Added in v0.6.0)*: When `gateway.podDisruptionBudget.enabled` is `null` (default) and `gateway.replicaCount > 1`, `pdb.yaml` automatically provisions a `PodDisruptionBudget` with `minAvailable: 1` (or `maxUnavailable` if set).
 - **Zero-Trust Egress (`egress.*`)** *(Changed in v0.6.0)*: Enabled by default (`egress.enabled: true`, `egress.transparent: true`), injecting the `cubepod-egress` sidecar (`egress.image.*`) on port `18080` and swapping `cpodref_` placeholders against `egress.exchangeUrl`. Both `egress.transparent` and `featureGates.transparentEgress` must be `true` for `TransparentEgress` (`CUBEPOD_TRANSPARENT=1` + `NET_ADMIN`) to activate. See [Zero-Trust Egress](/concepts/zero-trust-egress/).
 - **E2B Secrets HA Store (`secrets.*`)** *(Added in v0.6.0)*: Configures `CUBEPOD_SECRETS_BACKEND` (`"k8s"` default for multi-replica HA via `KubeSecretBackend`, `"file"` using `secrets.dir`, or `"disabled"`) and encryption key wiring (`secrets.existingSecret`, inline `secrets.encryptionKey`, or legacy fallback `gateway.secretsKeySecret`).
