@@ -43,10 +43,30 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag }}"
-          for pkg in cubepod-podd cubepod-controller cubepod-gateway cubepod-egress cubepod-sandbox cubepod-desktop "charts%2Fcubepod"; do
+          for pkg in cubepod-podd cubepod-controller cubepod-gateway cubepod-egress cubepod-sandbox cubepod-desktop; do
             versions=$(gh api "/users/${OWNER}/packages/container/${pkg}/versions" --paginate)
-            for id in $(echo "$versions" | jq -r --arg tag "$TAG" 'select(type=="array") | .[] | select((.metadata.container.tags // []) | index($tag)) | .id'); do
+            for id in $(echo "$versions" | jq -r --arg tag "$TAG" '.[] | select((.metadata.container.tags // []) | index($tag)) | .id'); do
               gh api -X DELETE "/users/${OWNER}/packages/container/${pkg}/versions/${id}"
               echo "deleted ${pkg} version ${id} (${TAG})"
             done
           done
+
+      # The nested chart package (charts/cubepod) is not visible to the REST
+      # package API through GITHUB_TOKEN, so delete its manifest through the
+      # OCI registry API instead.
+      - name: Delete Helm chart manifest
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          CHART_VERSION="${TAG#v}"
+          REPO="${OWNER}/charts/cubepod"
+          registry_token=$(curl -fsS -u "${{ github.actor }}:${GH_TOKEN}" "https://ghcr.io/token?scope=repository:${REPO}:delete" | jq -r .token)
+          digest=$(curl -fsSI -H "Authorization: Bearer ${registry_token}" \
+            -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.cncf.helm.chart.content.v1.tar+gzip" \
+            "https://ghcr.io/v2/${REPO}/manifests/${CHART_VERSION}" | tr -d '\r' | awk 'tolower($1)=="docker-content-digest:"{print $2}')
+          if [[ -n "$digest" ]]; then
+            curl -fsS -X DELETE -H "Authorization: Bearer ${registry_token}" "https://ghcr.io/v2/${REPO}/manifests/${digest}"
+            echo "deleted ${REPO}:${CHART_VERSION} (${digest})"
+          else
+            echo "no chart ${REPO}:${CHART_VERSION}"
+          fi
