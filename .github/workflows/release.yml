@@ -103,10 +103,11 @@ jobs:
 
           # Unified tarball (binaries + SDKs, nothing is published to external registries)
           python -m pip install --upgrade pip build
-          python -m build sdks/python --outdir "${DIST_DIR}/sdks"
-          npm pack ./sdks/typescript --pack-destination "${DIST_DIR}/sdks"
+          python -m build sdks/python --outdir "${DIST_DIR}/.sdks"
+          npm pack ./sdks/typescript --pack-destination "${DIST_DIR}/.sdks"
           tar -czf "${DIST_DIR}/cubepod-${TAG_NAME}-${ARCH}.tar.gz" -C bin .
-          tar -czf "${DIST_DIR}/cubepod-${TAG_NAME}-sdks.tar.gz" -C "${DIST_DIR}/sdks" .
+          tar -czf "${DIST_DIR}/cubepod-${TAG_NAME}-sdks.tar.gz" -C "${DIST_DIR}/.sdks" .
+          rm -rf "${DIST_DIR}/.sdks"
 
           cd "${DIST_DIR}"
           # Checksum everything except the checksum file itself.
