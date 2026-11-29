@@ -62,17 +62,25 @@ jobs:
           REPO="${OWNER}/charts/cubepod"
           registry_token=$(curl -fsS -u "${{ github.actor }}:${GH_TOKEN}" "https://ghcr.io/token?scope=repository:${REPO}:delete" | jq -r .token)
           # HEAD returns 404/405 once the tag is gone; treat that as already retracted.
-          digest=$(curl -sSI -H "Authorization: Bearer ${registry_token}" \
-            -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.cncf.helm.chart.content.v1.tar+gzip" \
+          # Try deleting by tag first (GHCR honours it for Helm charts), then by
+          # digest. 404 after the attempt means the tag is gone.
+          accept="application/vnd.oci.image.manifest.v1+json, application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+          head_status=$(curl -sS -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer ${registry_token}" \
+            -H "Accept: ${accept}" "https://ghcr.io/v2/${REPO}/manifests/${CHART_VERSION}")
+          if [[ "$head_status" != 200 ]]; then
+            echo "no chart ${REPO}:${CHART_VERSION} (HEAD HTTP ${head_status})"
+            exit 0
+          fi
+          digest=$(curl -sSI -H "Authorization: Bearer ${registry_token}" -H "Accept: ${accept}" \
             "https://ghcr.io/v2/${REPO}/manifests/${CHART_VERSION}" | tr -d '\r' | awk 'tolower($1)=="docker-content-digest:"{print $2}')
-          if [[ -n "$digest" ]]; then
-            status=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer ${registry_token}" "https://ghcr.io/v2/${REPO}/manifests/${digest}")
-            if [[ "$status" == 202 || "$status" == 404 || "$status" == 405 ]]; then
-              echo "deleted ${REPO}:${CHART_VERSION} (${digest}, HTTP ${status})"
-            else
-              echo "chart delete returned HTTP ${status}; delete it from https://github.com/users/${OWNER}/packages/container/charts%2Fcubepod/settings" >&2
-              exit 1
-            fi
+          echo "chart ${REPO}:${CHART_VERSION} digest=${digest}"
+          del_status=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer ${registry_token}" \
+            "https://ghcr.io/v2/${REPO}/manifests/${digest:-$CHART_VERSION}")
+          verify=$(curl -sS -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer ${registry_token}" -H "Accept: ${accept}" \
+            "https://ghcr.io/v2/${REPO}/manifests/${CHART_VERSION}")
+          if [[ "$verify" != 200 ]]; then
+            echo "deleted ${REPO}:${CHART_VERSION} (DELETE HTTP ${del_status})"
           else
-            echo "no chart ${REPO}:${CHART_VERSION} (already retracted)"
+            echo "chart delete did not take effect (DELETE HTTP ${del_status}, tag still resolves); delete it from https://github.com/users/${OWNER}/packages/container/charts%2Fcubepod/settings" >&2
+            exit 1
           fi
