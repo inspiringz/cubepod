@@ -1,0 +1,12 @@
+name: Debug packages
+on: workflow_dispatch
+permissions:
+  packages: read
+jobs:
+  dbg:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          gh api "/users/${{ github.repository_owner }}/packages?package_type=container" --jq '.[] | "\(.name) \(.namespace) \(.version_count)"'
+          echo "--- charts/cubepod versions:"
+          gh api "/users/${{ github.repository_owner }}/packages/container/charts%2Fcubepod/versions" --jq '.[] | "\(.id) \(.metadata.container.tags)"' || echo "API failed"
