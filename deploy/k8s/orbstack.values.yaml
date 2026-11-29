@@ -1,0 +1,76 @@
+global:
+  imageRegistry: "docker.io"
+  repository: "cubepod-local"
+  imagePullSecrets: []
+
+runtime:
+  # OrbStack exposes no Kata RuntimeClass; use the plain container runtime.
+  runtimeClassName: ""
+  poddInjectionMode: "initContainer"
+  poddInjectorImage: "cubepod-local/podd:dev"
+  defaultSandboxImage: "cubepod-local/sandbox:dev"
+
+storage:
+  # local-path is OrbStack's default provisioner and only supports Filesystem mode.
+  storageClassName: "local-path"
+  volumeMode: "Filesystem"
+  rootfsSize: "1Gi"
+  workspaceSize: "1Gi"
+
+warmPool:
+  enabled: false
+
+gateway:
+  replicaCount: 1
+  image:
+    registry: "docker.io"
+    repository: "cubepod-local/gateway"
+    tag: "dev"
+    pullPolicy: "Never"
+  service:
+    type: "NodePort"
+    port: 8080
+    nodePort: 32380
+  persistence:
+    enabled: false
+
+controller:
+  replicaCount: 1
+  image:
+    registry: "docker.io"
+    repository: "cubepod-local/controller"
+    tag: "dev"
+    pullPolicy: "Never"
+  syncInterval: "2s"
+
+egress:
+  enabled: true
+  transparent: true
+  image:
+    registry: "docker.io"
+    repository: "cubepod-local/egress"
+    tag: "dev"
+    pullPolicy: "Never"
+  # The Vault exchange endpoint is served by the gateway in this release.
+  exchangeUrl: "http://cubepod-gateway.cubepod-system.svc:8080/internal/v1/egress/exchange"
+  # Recorder mTLS reuses the per-sandbox egress certificate (same root CA), so no
+  # dedicated client Secret is needed. The recorder's server certificate is minted
+  # from the persisted egress CA into cubepod-egress-ca-recorder.
+  caSecretName: "cubepod-egress-ca"
+  auditRecorderSecret: ""
+  recorder:
+    serverHosts: "fake-recorder.cubepod-system.svc,fake-recorder.cubepod-system.svc.cluster.local,fake-recorder"
+
+featureGates:
+  e2bTemplateAPI: true
+  transparentEgress: true
+  egressProxyAudit: true
+  desktopStack: false
+  statelessGatewayHA: false
+  firecrackerVolumeNFS: false
+
+volumes:
+  # Official E2B volumes need an RWX PVC; local-path is RWO only. Not needed for
+  # the CEP-0032 egress tests.
+  enabled: false
+  rwxStorageClassName: ""

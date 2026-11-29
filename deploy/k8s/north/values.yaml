@@ -1,0 +1,77 @@
+# CubePod "north" profile: single-node k3s + Kata Containers 4.4 (kata-deploy) +
+# OpenEBS LVM-LocalPV on a dedicated volume group. Chart defaults
+# (3Gi rootfs + 5Gi workspace, one warm replica) fit five sandboxes per VG. Images are built locally and loaded
+# into the node's containerd store (pullPolicy: Never); ghcr release images do
+# not contain the CEP-0032 egress work.
+global:
+  imageRegistry: "docker.io"
+  repository: "cubepod-local"
+  imagePullSecrets: []
+
+runtime:
+  runtimeClassName: "kata-qemu"
+  poddInjectionMode: "initContainer"
+  poddInjectorImage: "cubepod-local/podd:dev"
+  defaultSandboxImage: "cubepod-local/sandbox:dev"
+
+storage:
+  # 3Gi/5Gi defaults now come from the chart; only the backend differs here.
+  storageClassName: "cubepod-lvm-block"
+  volumeMode: "Block"
+
+# Keep standbys off until the cold-start path is verified; each warm replica
+# holds one 8Gi sandbox worth of the 40Gi VG.
+warmPool:
+  enabled: false
+
+gateway:
+  replicaCount: 1
+  image:
+    registry: "docker.io"
+    repository: "cubepod-local/gateway"
+    tag: "dev"
+    pullPolicy: "Never"
+  service:
+    type: "NodePort"
+    port: 8080
+    nodePort: 32380
+  persistence:
+    enabled: false
+
+controller:
+  replicaCount: 1
+  image:
+    registry: "docker.io"
+    repository: "cubepod-local/controller"
+    tag: "dev"
+    pullPolicy: "Never"
+  syncInterval: "2s"
+
+egress:
+  enabled: true
+  transparent: true
+  image:
+    registry: "docker.io"
+    repository: "cubepod-local/egress"
+    tag: "dev"
+    pullPolicy: "Never"
+  exchangeUrl: "http://cubepod-gateway.cubepod-system.svc:8080/internal/v1/egress/exchange"
+  # Egress root CA is persisted by the gateway; the recorder server certificate
+  # is minted from it into cubepod-egress-ca-recorder.
+  caSecretName: "cubepod-egress-ca"
+  auditRecorderSecret: ""
+  recorder:
+    serverHosts: "cubepod-traffic-recorder.cubepod-system.svc,cubepod-traffic-recorder.cubepod-system.svc.cluster.local,cubepod-traffic-recorder"
+
+featureGates:
+  e2bTemplateAPI: true
+  transparentEgress: true
+  egressProxyAudit: true
+  desktopStack: false
+  statelessGatewayHA: false
+  firecrackerVolumeNFS: false
+
+volumes:
+  # Official E2B volumes need an RWX PVC; LVM-LocalPV is RWO only.
+  enabled: false
+  rwxStorageClassName: ""

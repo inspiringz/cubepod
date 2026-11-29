@@ -1,0 +1,16 @@
+# Drop into /var/lib/rancher/k3s/server/manifests/ on the k3s server when the
+# host's upstream DNS breaks EDNS0 queries (VMware NAT resolvers such as
+# 172.16.x.2 are known to return malformed replies to OPT-bearing queries).
+# The Go resolver used by cubepod-egress always sends EDNS0, so without this
+# sandbox egress lookups fail with "no such host" on cold cache.
+#
+# `custom.override` is imported INSIDE the default `.:53` block, so only
+# directives are allowed here (no server block).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  custom.override: |
+    forward . 8.8.8.8 1.1.1.1

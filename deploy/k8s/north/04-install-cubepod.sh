@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Install or upgrade CubePod from the local Helm chart.
+#
+# Two image sources:
+#   CUBEPOD_IMAGE_SOURCE=local     (default) Build images on this workstation,
+#                                  docker save | ssh | ctr import into the node,
+#                                  then install with pullPolicy: Never.
+#   CUBEPOD_IMAGE_SOURCE=registry  Images are pulled from a public registry.
+#                                  (default ghcr.io/cubeplexai/cubepod-*:<CUBEPOD_IMAGE_TAG>,
+#                                  override with CUBEPOD_IMAGE_REGISTRY / CUBEPOD_IMAGE_OWNER)
+#
+# Env (local source):
+#   CUBEPOD_NODE_SSH=user@host      SSH target for ctr import (default: none, images must
+#                                   already be present in the node's containerd)
+#   CUBEPOD_IMAGE_TAG=dev           Image tag used for the cubepod-local/* images
+#   CUBEPOD_SKIP_BUILD=1            Skip docker build, only ship/import
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "${HERE}/../../.." && pwd)"
+export KUBECONFIG="${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
+
+SOURCE="${CUBEPOD_IMAGE_SOURCE:-local}"
+TAG="${CUBEPOD_IMAGE_TAG:-dev}"
+IMAGE_REGISTRY="${CUBEPOD_IMAGE_REGISTRY:-ghcr.io}"
+IMAGE_OWNER="${CUBEPOD_IMAGE_OWNER:-cubeplexai}"
+NODE_SSH="${CUBEPOD_NODE_SSH:-}"
+RELEASE="${CUBEPOD_RELEASE:-cubepod}"
+NS="${CUBEPOD_NAMESPACE:-cubepod-system}"
+EXTRA_VALUES="${CUBEPOD_EXTRA_VALUES:-}"
+
+if [[ "$SOURCE" == "registry" ]]; then
+  [[ "$TAG" == "dev" ]] && TAG="v0.8.1"
+  echo "Using public images ${IMAGE_REGISTRY}/${IMAGE_OWNER}/cubepod-*:${TAG}"
+  VALUES=()   # values.yaml pins cubepod-local; start from chart defaults instead
+elif [[ "$SOURCE" == "local" ]]; then
+  if [[ "${CUBEPOD_SKIP_BUILD:-0}" != "1" ]]; then
+    echo "Building images (${TAG})"
+    for img in controller gateway egress podd sandbox; do
+      docker build -q -f "${REPO}/images/${img}/Dockerfile" -t "cubepod-local/${img}:${TAG}" "${REPO}" >/dev/null
+    done
+  fi
+  if [[ -n "$NODE_SSH" ]]; then
+    echo "Shipping images to ${NODE_SSH}"
+    docker save $(for img in controller gateway egress podd sandbox; do echo "cubepod-local/${img}:${TAG}"; done) \
+      | gzip | ssh "$NODE_SSH" 'sudo -n ctr -n k8s.io images import -'
+  fi
+fi
+
+echo "Packaging chart"
+CHART="$(mktemp -d)/cubepod.tgz"
+helm package "${REPO}/deploy/helm/cubepod" --destination "$(dirname "$CHART")" >/dev/null
+
+# cubepod-workloads is managed by the chart, but Helm's three-way merge does not
+# recreate it if someone deleted it outside of a release. Make sure it exists.
+kubectl get ns cubepod-workloads >/dev/null 2>&1 || kubectl create ns cubepod-workloads >/dev/null
+
+[[ "$SOURCE" == "local" ]] && VALUES=("${HERE}/values.yaml") || VALUES=()
+[[ -n "$EXTRA_VALUES" ]] && VALUES+=(-f "$EXTRA_VALUES")
+
+# Image overrides. local: values.yaml pins every image to tag "dev", re-tag when
+# CUBEPOD_IMAGE_TAG differs. registry: chart defaults already point at
+# ghcr.io/cubeplexai/*; re-point when registry/owner/tag differ from the default.
+if [[ "$SOURCE" == "registry" ]]; then
+  TAG_OVERRIDE="$(mktemp)"
+  cat > "$TAG_OVERRIDE" <<YAML
+global:
+  imageRegistry: "${IMAGE_REGISTRY}"
+  repository: "${IMAGE_OWNER}"
+gateway:
+  image: {registry: "${IMAGE_REGISTRY}", repository: "${IMAGE_OWNER}/cubepod-gateway", tag: "${TAG}", pullPolicy: IfNotPresent}
+controller:
+  image: {registry: "${IMAGE_REGISTRY}", repository: "${IMAGE_OWNER}/cubepod-controller", tag: "${TAG}", pullPolicy: IfNotPresent}
+egress:
+  image: {registry: "${IMAGE_REGISTRY}", repository: "${IMAGE_OWNER}/cubepod-egress", tag: "${TAG}", pullPolicy: IfNotPresent}
+runtime:
+  poddInjectorImage: "${IMAGE_REGISTRY}/${IMAGE_OWNER}/cubepod-podd:${TAG}"
+  defaultSandboxImage: "${IMAGE_REGISTRY}/${IMAGE_OWNER}/cubepod-sandbox:${TAG}"
+YAML
+  VALUES+=(-f "$TAG_OVERRIDE")
+elif [[ "$TAG" != "dev" ]]; then
+  TAG_OVERRIDE="$(mktemp)"
+  cat > "$TAG_OVERRIDE" <<YAML
+gateway:
+  image: {tag: "${TAG}"}
+controller:
+  image: {tag: "${TAG}"}
+egress:
+  image: {tag: "${TAG}"}
+runtime:
+  poddInjectorImage: "cubepod-local/podd:${TAG}"
+  defaultSandboxImage: "cubepod-local/sandbox:${TAG}"
+YAML
+  VALUES+=(-f "$TAG_OVERRIDE")
+fi
+
+echo "Installing CubePod release ${RELEASE} (${SOURCE} images, tag ${TAG})"
+helm upgrade --install "${RELEASE}" "$CHART" \
+  --namespace "${NS}" --create-namespace \
+  -f "${VALUES[@]}" --wait --timeout 5m
+[[ -n "${TAG_OVERRIDE:-}" ]] && rm -f "$TAG_OVERRIDE"
+
+kubectl -n "${NS}" get pods
+echo "Gateway NodePort:"; kubectl -n "${NS}" get svc cubepod-gateway
