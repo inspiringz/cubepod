@@ -67,13 +67,20 @@ upstream release that follows resolves them.
 
 | Artifact | Where |
 | :--- | :--- |
-| Binaries (`podd`, `podd-init`, `cubepod-*`), SDK tarballs, `SHA256SUMS` | GitHub Release (prerelease) |
+| `cubepod-<tag>-linux-amd64.tar.gz` — all binaries, `SHA256SUMS` | GitHub Release (prerelease) |
+| `cubepod-<tag>.tgz` — Helm chart (same as the OCI chart) | GitHub Release |
+| `cubepod-<pyver>-py3-none-any.whl`, `.tar.gz` (sdist) — Python SDK | GitHub Release (not on PyPI) |
+| `cubepod-sdk-typescript-<ver>.tgz` — TypeScript SDK | GitHub Release (not on npm) |
 | Images `cubepod-{podd,controller,gateway,egress,sandbox,desktop}`, amd64 + arm64 | `ghcr.io/<owner>/cubepod-*:<tag>` |
 | Helm chart | `oci://ghcr.io/<owner>/charts/cubepod:<chart-version>` |
 | `release-manifest-<tag>.yaml` (image digests) | GitHub Release |
 
 `sandbox-base` and `volume-nfs` are built by CI but not published (not used by
 the fork's deployment profile).
+
+The Release body is generated: install command, image digests, and the fork
+commits since the upstream tag (`git log v0.8.1..HEAD`), so the notes always
+match the tag without a hand-written changelog.
 
 5. If the images are still private after the first release, make them public
    once under `https://github.com/users/<owner>/packages` (Package settings →
@@ -82,6 +89,25 @@ the fork's deployment profile).
 
 Re-running a release: Actions → Release → Run workflow → enter the existing
 tag. Never move or overwrite an existing tag; cut the next `-fork.<n>`.
+
+## Retracting a broken release
+
+Only while nobody outside the fork depends on the tag (early fork builds, or a
+chart/image that is wrong enough to break installs):
+
+```bash
+gh release delete v0.8.1-fork.1 --repo <owner>/cubepod --cleanup-tag --yes
+for p in podd controller gateway egress sandbox desktop; do
+  id=$(gh api "/users/<owner>/packages/container/cubepod-${p}/versions" \
+       --jq ".[] | select(.metadata.container.tags[]? == \"v0.8.1-fork.1\") | .id")
+  [[ -n "$id" ]] && gh api -X DELETE "/users/<owner>/packages/container/cubepod-${p}/versions/${id}"
+done
+```
+
+GHCR version deletion needs `delete:packages` scope; the package page
+(`https://github.com/users/<owner>/packages/container/cubepod-<name>/settings`)
+also works. Once a tag has consumers, do not retract it — release the next
+`-fork.<n>` instead.
 
 ## How versions are injected
 

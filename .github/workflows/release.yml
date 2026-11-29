@@ -11,7 +11,8 @@ name: Release
 #   chart     -> oci://ghcr.io/<owner>/charts/cubepod:<version>
 #   manifest  -> GitHub Release asset (image digest manifest)
 #
-# SDKs are packaged into the release tarball but NOT published to PyPI/npm.
+# SDKs are shipped as wheel/sdist/npm tgz on the GitHub Release but NOT
+# published to PyPI/npm.
 # Version numbers are injected into the working tree by scripts/fork-version.sh
 # right after checkout (nothing is committed back), so a tag of the form
 # v<upstream>-fork.<n> drives every artifact without a version-bump commit.
@@ -65,6 +66,26 @@ jobs:
           echo "chart_version=${chart_version}" >> "$GITHUB_OUTPUT"
           echo "release: $RELEASE_TAG  chart: $chart_version  images: ghcr.io/$IMAGE_OWNER/cubepod-*:$RELEASE_TAG"
 
+      # Fork-specific changes since the upstream release this tag is based on
+      # (v0.8.1-fork.N -> commits on top of upstream tag v0.8.1).
+      - name: Collect changes since upstream base
+        run: |
+          set -euo pipefail
+          base="v${RELEASE_TAG#v}"        # v0.8.1-fork.N
+          base="v${base%%-fork.*}"        # v0.8.1
+          if git rev-parse -q --verify "refs/tags/${base}" >/dev/null; then
+            range="${base}..HEAD"
+          else
+            # Upstream tag not fetched: fall back to the fork's own history.
+            range="HEAD"
+          fi
+          {
+            echo "### Changes since upstream \`${base}\`"
+            echo
+            git log --reverse --format='- %s (`%h`)' "${range}"
+          } > CHANGES.md
+          cat CHANGES.md
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -95,19 +116,17 @@ jobs:
           DIST_DIR="dist"
           mkdir -p ${DIST_DIR}
 
-          for binary in podd-init podd cubepod-controller cubepod-gateway cubepod-egress cubepod-volume-nfs cubepod; do
-            if [ -f "bin/${binary}" ]; then
-              cp "bin/${binary}" "${DIST_DIR}/${binary}-${TAG_NAME}-${ARCH}"
-            fi
-          done
-
-          # Unified tarball (binaries + SDKs, nothing is published to external registries)
-          python -m pip install --upgrade pip build
-          python -m build sdks/python --outdir "${DIST_DIR}/.sdks"
-          npm pack ./sdks/typescript --pack-destination "${DIST_DIR}/.sdks"
+          # One tarball with every binary. Single binaries are not shipped
+          # separately: they duplicate the tarball and double the asset list.
           tar -czf "${DIST_DIR}/cubepod-${TAG_NAME}-${ARCH}.tar.gz" -C bin .
-          tar -czf "${DIST_DIR}/cubepod-${TAG_NAME}-sdks.tar.gz" -C "${DIST_DIR}/.sdks" .
-          rm -rf "${DIST_DIR}/.sdks"
+
+          # SDKs as installable packages (wheel/sdist for pip, tgz for npm),
+          # since nothing is published to PyPI/npm.
+          python -m pip install --upgrade pip build
+          python -m build sdks/python --outdir "${DIST_DIR}"
+          npm pack ./sdks/typescript --pack-destination "${DIST_DIR}"
+          # npm and helm both produce cubepod-<ver>.tgz; keep them apart.
+          mv "${DIST_DIR}/cubepod-"*".tgz" "${DIST_DIR}/cubepod-sdk-typescript-${TAG_NAME#v}.tgz"
 
           cd "${DIST_DIR}"
           # Checksum everything except the checksum file itself.
@@ -118,7 +137,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-binaries
-          path: dist
+          path: |
+            dist
+            CHANGES.md
           retention-days: 5
 
   publish-images:
@@ -305,16 +326,32 @@ jobs:
         run: |
           set -euo pipefail
           ls -la dist
-          NOTES="dist/RELEASE_NOTES.md"
+          NOTES="$(mktemp -d)/RELEASE_NOTES.md"
+          CHANGES="$(cat dist/CHANGES.md 2>/dev/null || echo '_No change list available._')"
+          rm -f dist/CHANGES.md
           {
             echo "CubePod fork release \`${RELEASE_TAG}\`"
             echo
-            echo "Images: \`ghcr.io/${IMAGE_OWNER}/cubepod-*:${RELEASE_TAG}\`"
-            echo "Chart:  \`oci://ghcr.io/${IMAGE_OWNER}/charts/cubepod:${CHART_VERSION}\`"
+            echo '## Install'
             echo
+            echo '```bash'
+            echo "helm upgrade --install cubepod oci://ghcr.io/${IMAGE_OWNER}/charts/cubepod --version ${CHART_VERSION} \\"
+            echo '  --namespace cubepod-system --create-namespace'
+            echo '```'
             echo '```'
             cat dist/release-manifest-*.yaml || true
             echo '```'
+            echo
+            echo "$CHANGES"
+            echo
+            echo '## Assets'
+            echo
+            echo '- `cubepod-*-*-linux-amd64.tar.gz` — all binaries (`cubepod`, `cubepod-{controller,gateway,egress,volume-nfs}`, `podd`, `podd-init`)'
+            echo '- `cubepod-<ver>.tgz` — Helm chart (same as the OCI chart, for offline install)'
+            echo '- `cubepod-*-py3-none-any.whl` / `cubepod-*.tar.gz` (sdist) — Python SDK: `pip install ./cubepod-*.whl`'
+            echo '- `cubepod-sdk-typescript-*.tgz` — TypeScript SDK: `npm install ./cubepod-sdk-typescript-*.tgz`'
+            echo '- `release-manifest-*.yaml` — image digests'
+            echo '- `SHA256SUMS`'
           } > "$NOTES"
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release edit "${RELEASE_TAG}" --title "CubePod ${RELEASE_TAG}" --notes-file "$NOTES" --prerelease
