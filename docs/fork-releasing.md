@@ -51,9 +51,28 @@ Nothing version-related needs editing: `scripts/fork-version.sh` derives every
 version from the next tag. `vNEXT` markers in `website/` are left alone; the
 upstream release that follows resolves them.
 
+## Validating main before a release
+
+Every push to `main` runs `main-build.yml`, which publishes a **test build**:
+`ghcr.io/<owner>/cubepod-{podd,controller,gateway,egress,sandbox}:main-<sha7>`
+and `oci://ghcr.io/<owner>/charts/cubepod:<upstream>-dev.<yyyymmddHHMM>`
+(amd64 only, no desktop image, no GitHub Release). Deploy it on the test
+cluster with the command printed in the workflow's summary, run
+`deploy/k8s/north/05-verify.sh`, and only tag a release once it is green:
+
+```bash
+CUBEPOD_IMAGE_SOURCE=registry CUBEPOD_IMAGE_TAG=main-<sha7> \
+CUBEPOD_CHART_VERSION=<upstream>-dev.<yyyymmddHHMM> ./04-install-cubepod.sh
+./05-verify.sh
+```
+
+A tag is therefore always a build that has been verified end-to-end; do not
+tag to "try something out" — use the `main-<sha>` build.
+
 ## Cutting a fork release
 
-1. `main` is green (CI passed on the last push) and the working tree is clean.
+1. `main` is green (CI passed on the last push), the latest `main-<sha>` build
+   passed `05-verify.sh` on the test cluster, and the working tree is clean.
 2. Tag and push:
 
    ```bash

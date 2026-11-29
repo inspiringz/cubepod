@@ -16,26 +16,45 @@
 # Usage:
 #   scripts/fork-version.sh print  <tag> [owner]      # prints chart version
 #   scripts/fork-version.sh apply  <tag> <owner>      # rewrites the working tree
+#   scripts/fork-version.sh dev    <sha> <chart-version> <owner>
+#       # main-branch test build: image tag main-<sha>, chart version
+#       # <upstream>-dev.<n> (a SemVer prerelease), same rewrites otherwise.
+#       # Not a release; used to validate main on a test cluster before tagging.
 set -euo pipefail
 
 usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
 cmd="${1:-}"; tag="${2:-}"; owner="${3:-}"
-[[ -n "$cmd" && -n "$tag" ]] || usage
 
-# --- parse -------------------------------------------------------------------
-base="${tag#v}"
-if [[ ! "$base" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-fork\.([0-9]+)$ ]]; then
-  echo "fork-version: tag must look like v0.8.1-fork.N, got '$tag'" >&2
-  exit 2
+if [[ "$cmd" == "dev" ]]; then
+  # dev <sha> <chart-version> <owner>
+  sha="${2:-}"; chart_version="${3:-}"; owner="${4:-}"
+  [[ -n "$sha" && -n "$chart_version" && -n "$owner" ]] || usage
+  if [[ ! "$chart_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
+    echo "fork-version: dev chart version must look like 0.8.1-dev.N, got '$chart_version'" >&2
+    exit 2
+  fi
+  tag="main-${sha}"
+  base="${chart_version%%-dev.*}"
+  pep440_version="${base}+dev.$(date +%s)"
+  cmd="apply"
+elif [[ "$cmd" == "print" || "$cmd" == "apply" ]]; then
+  [[ -n "$tag" ]] || usage
+  base="${tag#v}"
+  if [[ ! "$base" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-fork\.([0-9]+)$ ]]; then
+    echo "fork-version: tag must look like v0.8.1-fork.N, got '$tag'" >&2
+    exit 2
+  fi
+  upstream="${BASH_REMATCH[1]}"
+  n="${BASH_REMATCH[2]}"
+  chart_version="${upstream}-fork.${n}"
+  pep440_version="${upstream}+fork.${n}"
+else
+  usage
 fi
-upstream="${BASH_REMATCH[1]}"
-n="${BASH_REMATCH[2]}"
-chart_version="${upstream}-fork.${n}"
-pep440_version="${upstream}+fork.${n}"
 
 if [[ "$cmd" == "print" ]]; then
   echo "$chart_version"

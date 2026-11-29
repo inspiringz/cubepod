@@ -1,0 +1,135 @@
+name: Main build
+
+# Test builds from main, for validating a change on a real cluster before it
+# is tagged. Produces:
+#   ghcr.io/<owner>/cubepod-{podd,controller,gateway,egress,sandbox}:main-<sha7>
+#   oci://ghcr.io/<owner>/charts/cubepod:<upstream>-dev.<yyyymmddHHMM>
+# amd64 only (test clusters), desktop image skipped. These are not releases:
+# release.yml runs on v*-fork.* tags and is the only publish path.
+#
+# Deploy on the test node with:
+#   CUBEPOD_IMAGE_SOURCE=registry CUBEPOD_IMAGE_TAG=main-<sha7> \
+#   CUBEPOD_CHART_VERSION=<upstream>-dev.<yyyymmddHHMM> 04-install-cubepod.sh
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: main-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_OWNER: ${{ github.repository_owner }}
+  SHA7: ${{ github.sha }}
+
+jobs:
+  chart:
+    name: Package & push dev chart
+    runs-on: ubuntu-latest
+    outputs:
+      chart_version: ${{ steps.v.outputs.chart_version }}
+      sha7: ${{ steps.v.outputs.sha7 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Inject dev version
+        id: v
+        run: |
+          set -euo pipefail
+          sha7="$(git rev-parse --short=7 HEAD)"
+          base="$(git describe --tags --match 'v[0-9]*' --abbrev=0 | sed 's/-fork\.[0-9]*$//; s/^v//')"
+          # SemVer prerelease; sortable by build time. Two builds in the same
+          # minute for the same base collide, which the push rejects (fine).
+          chart_version="${base}-dev.$(date -u +%Y%m%d%H%M)"
+          scripts/fork-version.sh dev "$sha7" "$chart_version" "$IMAGE_OWNER"
+          echo "sha7=${sha7}" >> "$GITHUB_OUTPUT"
+          echo "chart_version=${chart_version}" >> "$GITHUB_OUTPUT"
+          echo "image tag main-${sha7}, chart ${chart_version}"
+
+      - uses: azure/setup-helm@v4
+
+      - name: Lint, package, push
+        run: |
+          set -euo pipefail
+          helm lint deploy/helm/cubepod
+          helm template cubepod-ci deploy/helm/cubepod > /dev/null
+          helm package deploy/helm/cubepod --destination dist
+          helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
+          helm push dist/cubepod-*.tgz "oci://ghcr.io/${IMAGE_OWNER}/charts"
+
+  images:
+    name: Build & push ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    needs: [chart]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: cubepod-podd
+            dockerfile: images/podd/Dockerfile
+          - image: cubepod-controller
+            dockerfile: images/controller/Dockerfile
+          - image: cubepod-gateway
+            dockerfile: images/gateway/Dockerfile
+          - image: cubepod-egress
+            dockerfile: images/egress/Dockerfile
+          - image: cubepod-sandbox
+            dockerfile: images/sandbox/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inject dev version
+        run: |
+          set -euo pipefail
+          sha7="$(git rev-parse --short=7 HEAD)"
+          base="$(git describe --tags --match 'v[0-9]*' --abbrev=0 | sed 's/-fork\.[0-9]*$//; s/^v//')"
+          scripts/fork-version.sh dev "$sha7" "${base}-dev.$(date -u +%Y%m%d%H%M)" "$IMAGE_OWNER" >/dev/null
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          platforms: linux/amd64
+          tags: ghcr.io/${{ env.IMAGE_OWNER }}/${{ matrix.image }}:main-${{ needs.chart.outputs.sha7 }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+  summary:
+    name: Dev build summary
+    runs-on: ubuntu-latest
+    needs: [chart, images]
+    if: always() && needs.chart.result == 'success' && needs.images.result == 'success'
+    steps:
+      - name: Print deploy command
+        env:
+          CHART_VERSION: ${{ needs.chart.outputs.chart_version }}
+          SHA7: ${{ needs.chart.outputs.sha7 }}
+        run: |
+          {
+            echo "## Dev build \`main-${SHA7}\`"
+            echo
+            echo '```bash'
+            echo "CUBEPOD_IMAGE_SOURCE=registry CUBEPOD_IMAGE_TAG=main-${SHA7} \\"
+            echo "CUBEPOD_CHART_VERSION=${CHART_VERSION} ./04-install-cubepod.sh"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -10,7 +10,10 @@
 #                                  oci://ghcr.io/inspiringz/charts/cubepod:<version>
 #                                  and ghcr.io/inspiringz/cubepod-*:<tag>. Override
 #                                  with CUBEPOD_IMAGE_REGISTRY / CUBEPOD_IMAGE_OWNER /
-#                                  CUBEPOD_IMAGE_TAG (tag: v0.8.1-fork.N).
+#                                  CUBEPOD_IMAGE_TAG (v0.8.1-fork.N, or main-<sha> for
+#                                  a main-branch dev build) / CUBEPOD_CHART_VERSION
+#                                  (defaults to the tag without "v"; required for
+#                                  main-<sha> builds, taken from the workflow summary).
 #
 # Env (local source):
 #   CUBEPOD_NODE_SSH=user@host      SSH target for ctr import (default: none, images must
@@ -33,7 +36,12 @@ NS="${CUBEPOD_NAMESPACE:-cubepod-system}"
 EXTRA_VALUES="${CUBEPOD_EXTRA_VALUES:-}"
 
 if [[ "$SOURCE" == "registry" ]]; then
-  [[ "$TAG" == "dev" ]] && TAG="v0.8.1-fork.1"
+  # A release tag (v0.8.1-fork.N) or a main-branch test build (main-<sha>,
+  # built by .github/workflows/main-build.yml; pass CUBEPOD_CHART_VERSION too).
+  if [[ "$TAG" == "dev" ]]; then
+    echo "CUBEPOD_IMAGE_SOURCE=registry needs CUBEPOD_IMAGE_TAG (e.g. v0.8.1-fork.2, or main-<sha> for a dev build)" >&2
+    exit 2
+  fi
   echo "Using public images ${IMAGE_REGISTRY}/${IMAGE_OWNER}/cubepod-*:${TAG}"
   HELM_VALUES=()   # values.yaml pins cubepod-local; start from chart defaults instead
 elif [[ "$SOURCE" == "local" ]]; then
