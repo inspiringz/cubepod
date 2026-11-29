@@ -373,7 +373,10 @@ func TestMITMH2DomainFrontingAuthorityMismatchRejected(t *testing.T) {
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
-		if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusMisdirectedRequest {
+		// sniHostMismatch defaults to allow; the request is blocked by the
+		// network policy evaluated against the forwarded :authority, not by the
+		// SNI/Host check.
+		if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("%s: expected h2 421, got %s %d", name, resp.Proto, resp.StatusCode)
 		}
 	}

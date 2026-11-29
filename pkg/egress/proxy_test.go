@@ -508,8 +508,11 @@ func TestEgressProxy_RejectsHostAndURLMismatch(t *testing.T) {
 		t.Fatalf("read MITM response: %v", err)
 	}
 	_ = mitmResp.Body.Close()
-	if mitmResp.StatusCode != http.StatusMisdirectedRequest {
-		t.Fatalf("MITM mismatched inner URL.Host status = %d; want 421", mitmResp.StatusCode)
+	// sniHostMismatch defaults to allow. The absolute-form URL host agrees with
+	// the Host header, so the smuggling check passes; the request is blocked
+	// because the forwarded Host is not in AllowHosts.
+	if mitmResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("MITM mismatched inner URL.Host status = %d; want 403", mitmResp.StatusCode)
 	}
 
 	if deniedHits != 0 {

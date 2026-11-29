@@ -25,6 +25,7 @@ type CA struct {
 	caCert    *x509.Certificate
 	caKey     crypto.Signer
 	caCertPEM []byte
+	caKeyPEM  []byte
 	certPool  *x509.CertPool
 }
 
@@ -72,6 +73,14 @@ func NewCA() (*CA, error) {
 		Type:  "CERTIFICATE",
 		Bytes: caDER,
 	})
+	caKeyDER, err := x509.MarshalECPrivateKey(caKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal CA private key: %w", err)
+	}
+	caKeyPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "EC PRIVATE KEY",
+		Bytes: caKeyDER,
+	})
 
 	certPool := x509.NewCertPool()
 	certPool.AddCert(caCert)
@@ -80,6 +89,7 @@ func NewCA() (*CA, error) {
 		caCert:    caCert,
 		caKey:     caKey,
 		caCertPEM: caCertPEM,
+		caKeyPEM:  caKeyPEM,
 		certPool:  certPool,
 	}, nil
 }
@@ -135,6 +145,7 @@ func LoadCA(certPEM, keyPEM []byte) (*CA, error) {
 		caCert:    caCert,
 		caKey:     signer,
 		caCertPEM: certPEM,
+		caKeyPEM:  keyPEM,
 		certPool:  certPool,
 	}, nil
 }
@@ -155,6 +166,11 @@ func LoadCAFromFiles(certPath, keyPath string) (*CA, error) {
 // CACertPEM returns the PEM-encoded root CA certificate.
 func (ca *CA) CACertPEM() []byte {
 	return ca.caCertPEM
+}
+
+// CAKeyPEM returns the PEM-encoded root CA private key.
+func (ca *CA) CAKeyPEM() []byte {
+	return ca.caKeyPEM
 }
 
 // CertPool returns the x509.CertPool containing the root CA certificate.

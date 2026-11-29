@@ -395,8 +395,12 @@ func TestDomainFrontingHostMismatchRejected(t *testing.T) {
 		t.Fatalf("ReadResponse failed: %v", err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusMisdirectedRequest {
-		t.Fatalf("expected 421 Misdirected Request, got %d", resp.StatusCode)
+	// sniHostMismatch defaults to allow, so the SNI/Host mismatch itself is not
+	// rejected. The request is still blocked because the forwarded Host
+	// (evil.example.com) is not in AllowHosts, which the proxy now evaluates
+	// against the host that actually receives the traffic.
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for domain fronting to a non-allowlisted Host, got %d", resp.StatusCode)
 	}
 	if vaultCalls.Load() != 0 {
 		t.Fatalf("expected 0 Vault calls on domain fronting, got %d", vaultCalls.Load())

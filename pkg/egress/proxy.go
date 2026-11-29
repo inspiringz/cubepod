@@ -12,10 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -194,23 +197,26 @@ type EgressProxyConfig struct {
 	UpstreamDialAddr map[string]string
 	Transport        http.RoundTripper
 	Metrics          *Metrics
+	Audit            *AuditEmitter
 }
 
 // EgressProxy is the Zero-Trust Egress sidecar proxy.
 type EgressProxy struct {
-	sandboxID        string
-	policy           v1alpha1.NetworkPolicySpec
-	exchangeURL      string
-	exchangeHandler  http.Handler
-	clientTLSConfig  *tls.Config
-	mitmCA           *CA
-	upstreamRootCAs  *x509.CertPool
-	upstreamProxy    string
-	upstreamDialAddr map[string]string
-	transport        http.RoundTripper
-	httpClient       *http.Client
-	metrics          *Metrics
-	mu               sync.RWMutex
+	sandboxID         string
+	policy            v1alpha1.NetworkPolicySpec
+	exchangeURL       string
+	exchangeHandler   http.Handler
+	clientTLSConfig   *tls.Config
+	mitmCA            *CA
+	upstreamRootCAs   *x509.CertPool
+	upstreamProxy     string
+	upstreamDialAddr  map[string]string
+	transport         http.RoundTripper
+	httpClient        *http.Client
+	metrics           *Metrics
+	audit             *AuditEmitter
+	headerOpsCompiled []*regexp.Regexp
+	mu                sync.RWMutex
 
 	certMu    sync.RWMutex
 	certCache map[string]tls.Certificate
@@ -247,7 +253,11 @@ func NewEgressProxy(cfg EgressProxyConfig) *EgressProxy {
 		upstreamDialAddr: dialOverrides,
 		httpClient:       httpClient,
 		metrics:          metrics,
+		audit:            cfg.Audit,
 		certCache:        make(map[string]tls.Certificate),
+	}
+	if compiled, err := ValidateHeaderOps(cfg.Policy.HeaderOps); err == nil {
+		p.headerOpsCompiled = compiled
 	}
 
 	if cfg.Transport != nil {
@@ -280,9 +290,17 @@ func (p *EgressProxy) MetricsHandler() http.Handler {
 
 // SetPolicy updates the network policy at runtime.
 func (p *EgressProxy) SetPolicy(policy v1alpha1.NetworkPolicySpec) {
+	compiled, err := ValidateHeaderOps(policy.HeaderOps)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.policy = policy
+	if err == nil {
+		p.headerOpsCompiled = compiled
+	} else {
+		slog.Error("invalid headerOps in reloaded policy; header ops disabled", "err", err)
+		p.headerOpsCompiled = nil
+		p.policy.HeaderOps = nil
+	}
 }
 
 // GetPolicy returns the current network policy.
@@ -290,6 +308,29 @@ func (p *EgressProxy) GetPolicy() v1alpha1.NetworkPolicySpec {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.policy
+}
+
+// MetricsRegistry returns the sidecar metrics registry.
+func (p *EgressProxy) MetricsRegistry() *Metrics {
+	return p.metrics
+}
+
+// ConfigureAudit attaches an audit emitter after construction and starts it.
+// It must be called before any listener begins serving; the field is read
+// lock-free on the hot path. A nil emitter leaves audit disabled.
+func (p *EgressProxy) ConfigureAudit(e *AuditEmitter) {
+	if e == nil {
+		return
+	}
+	p.audit = e
+	e.Start()
+}
+
+// Audit returns the configured emitter, or nil.
+func (p *EgressProxy) Audit() *AuditEmitter {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.audit
 }
 
 func headerNameAllowed(allowed []string, headerName string) bool {
@@ -589,7 +630,16 @@ func (p *EgressProxy) TransparentHTTPHandler() http.Handler {
 }
 
 func (p *EgressProxy) forwardPlainHTTP(w http.ResponseWriter, r *http.Request, rawHost, targetHost string) {
-	newHeaders, err := p.replaceHeaderPlaceholders(r.Context(), r.Header, targetHost)
+	if streaming, kind := isStreamingOrUpgrade(r); streaming {
+		p.forwardPlainStreaming(w, r, rawHost, targetHost, kind)
+		return
+	}
+
+	hdr := r.Header.Clone()
+	if r.Host != "" {
+		p.applyHeaderOpsLocked(hdr, normalizeHost(r.Host))
+	}
+	newHeaders, err := p.replaceHeaderPlaceholders(r.Context(), hdr, targetHost)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("egress secret exchange forbidden: %v", err), http.StatusForbidden)
 		return
@@ -607,12 +657,18 @@ func (p *EgressProxy) forwardPlainHTTP(w http.ResponseWriter, r *http.Request, r
 	outReq.Header = newHeaders
 	outReq.Host = rawHost
 
+	route, _ := p.routeFor(targetHost)
+	capture := newAuditCapture(p.audit, r, targetHost, parsePortOr(portOf(rawHost, "80"), 80), route)
+	outReq.Body = capture.wrapRequestBody(outReq.Body)
+	start := time.Now()
 	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
 		http.Error(w, "upstream connection error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+	capture.recordResponseHeaders(resp)
+	resp.Body = capture.wrapResponseBody(resp.Body)
 
 	for k, vv := range resp.Header {
 		for _, v := range vv {
@@ -621,6 +677,78 @@ func (p *EgressProxy) forwardPlainHTTP(w http.ResponseWriter, r *http.Request, r
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+	capture.finish(start)
+}
+
+// forwardPlainStreaming relays a cleartext SSE/gRPC/upgrade request without header ops.
+func (p *EgressProxy) forwardPlainStreaming(w http.ResponseWriter, r *http.Request, rawHost, targetHost, kind string) {
+	outURL := *r.URL
+	outURL.Scheme = "http"
+	outURL.Host = rawHost
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
+	if err != nil {
+		http.Error(w, "failed to build upstream request: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	outReq.Header = r.Header.Clone()
+	outReq.Host = rawHost
+	resp, err := p.transport.RoundTrip(outReq)
+	if err != nil {
+		http.Error(w, "upstream connection error: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	route, _ := p.routeFor(targetHost)
+	auditHandshakeOnly(p.audit, r, targetHost, parsePortOr(portOf(rawHost, "80"), 80), resp.StatusCode, resp.Header, route, kind)
+
+	if hijacker, ok := w.(http.Hijacker); ok && resp.StatusCode == http.StatusSwitchingProtocols {
+		upstream, ok := resp.Body.(io.ReadWriteCloser)
+		if !ok {
+			return
+		}
+		clientConn, clientBr, err := hijacker.Hijack()
+		if err != nil {
+			_ = upstream.Close()
+			return
+		}
+		if err := writeUpgradeResponse(clientConn, resp); err != nil {
+			_ = upstream.Close()
+			_ = clientConn.Close()
+			return
+		}
+		relayBidirectional(clientBr.Reader, clientConn, upstream)
+		return
+	}
+
+	for k, vv := range resp.Header {
+		for _, v := range vv {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			_ = rc.Flush()
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+// portOf extracts the port from a host:port string, falling back to def.
+func portOf(hostPort string, def string) string {
+	if _, port, err := net.SplitHostPort(hostPort); err == nil && port != "" {
+		return port
+	}
+	return def
 }
 
 func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -795,24 +923,64 @@ func stripHopByHopHeaders(h http.Header) {
 }
 
 // prepareMITMRequest is shared by the HTTP/1.1 and HTTP/2 MITM paths. It enforces
-// Host/:authority == TLS SNI (domain-fronting defence), applies header transforms,
-// exchanges cpodref_/cbxref_ placeholders, strips hop-by-hop headers, and builds
-// the upstream request. It never closes req.Body; callers own the body lifecycle.
+// the sniHostMismatch policy, applies header ops, exchanges cpodref_/cbxref_
+// placeholders, strips hop-by-hop headers, and builds the upstream request.
+// It never closes req.Body; callers own the body lifecycle.
 func (p *EgressProxy) prepareMITMRequest(req *http.Request, sniHost, port string) (*http.Request, *mitmReject) {
-	if req.Host == "" || normalizeHost(req.Host) != sniHost ||
-		(req.URL.Scheme != "" && !strings.EqualFold(req.URL.Scheme, "https")) ||
+	policy := p.GetPolicy()
+	if req.Host == "" {
+		p.metrics.IncBlockedHost(req.Host)
+		return nil, &mitmReject{http.StatusMisdirectedRequest, "421 Misdirected Request: missing Host header\n"}
+	}
+	mismatch := normalizeHost(req.Host) != sniHost
+	if mismatch {
+		switch policy.SNIHostMismatchPolicy() {
+		case v1alpha1.SNIHostMismatchAllow:
+			p.metrics.IncSNIHostMismatch("allow")
+		case v1alpha1.SNIHostMismatchAudit:
+			p.metrics.IncSNIHostMismatch("audit")
+		default:
+			p.metrics.IncSNIHostMismatch("reject")
+			p.metrics.IncBlockedHost(req.Host)
+			return nil, &mitmReject{http.StatusMisdirectedRequest, "421 Misdirected Request: Host header does not match TLS SNI\n"}
+		}
+	}
+	// URL host, when present, must agree with the Host header. This check is
+	// independent of the SNI policy: an absolute-form URL that disagrees with
+	// Host is a request-smuggling signal, not a SNI override.
+	if (req.URL.Scheme != "" && !strings.EqualFold(req.URL.Scheme, "https")) ||
 		(req.URL.Host != "" && !sameHostPort(req.URL.Host, req.Host, port)) {
 		p.metrics.IncBlockedHost(req.Host)
-		return nil, &mitmReject{http.StatusMisdirectedRequest, "421 Misdirected Request: Host header does not match TLS SNI\n"}
+		return nil, &mitmReject{http.StatusMisdirectedRequest, "421 Misdirected Request: URL host does not match Host header\n"}
+	}
+	if mismatch {
+		// The request will be forwarded to req.Host, not to the SNI host, so the
+		// network policy must be evaluated against the host that actually receives
+		// the traffic. Otherwise an allowlist entry for the SNI host would authorize
+		// traffic to an unrelated Host.
+		if !CheckEgressAllowed(policy, normalizeHost(req.Host)) {
+			p.metrics.IncBlockedHost(req.Host)
+			return nil, &mitmReject{http.StatusForbidden, "403 Forbidden: egress to Host is denied by network policy\n"}
+		}
+	}
+	streaming, streamKind := isStreamingOrUpgrade(req)
+	if streaming {
+		p.metrics.IncStreamingExempt(streamKind)
 	}
 
 	hdr := req.Header.Clone()
 	if hdr == nil {
 		hdr = make(http.Header)
 	}
-	applyHeaderTransforms(hdr, p.GetPolicy(), sniHost)
+	if !streaming {
+		p.applyHeaderOpsLocked(hdr, req.Host)
+	}
 
-	newHeaders, err := p.replaceHeaderPlaceholders(req.Context(), hdr, sniHost)
+	exchangeHost := sniHost
+	if mismatch {
+		exchangeHost = normalizeHost(req.Host)
+	}
+	newHeaders, err := p.replaceHeaderPlaceholders(req.Context(), hdr, exchangeHost)
 	if err != nil {
 		return nil, &mitmReject{http.StatusForbidden, fmt.Sprintf("403 Forbidden: %v\n", err)}
 	}
@@ -889,6 +1057,12 @@ func (p *EgressProxy) serveMITMHTTP1(tlsConn *tls.Conn, upstreamTransport *http.
 			return
 		}
 
+		streaming, streamKind := isStreamingOrUpgrade(req)
+		if streaming {
+			p.relayStreamingHTTP1(br, tlsConn, upstreamTransport, req, sniHost, port, streamKind)
+			return
+		}
+
 		outReq, rej := p.prepareMITMRequest(req, sniHost, port)
 		if rej != nil {
 			_ = req.Body.Close()
@@ -896,21 +1070,156 @@ func (p *EgressProxy) serveMITMHTTP1(tlsConn *tls.Conn, upstreamTransport *http.
 			return
 		}
 
+		route, _ := p.routeFor(sniHost)
+		capture := newAuditCapture(p.audit, req, sniHost, parsePortOr(port, 443), route)
+		outReq.Body = capture.wrapRequestBody(outReq.Body)
+
+		start := time.Now()
 		resp, err := upstreamTransport.RoundTrip(outReq)
 		_ = req.Body.Close()
 		if err != nil {
 			_ = writeMITMErrorResponse(tlsConn, http.StatusBadGateway, fmt.Sprintf("502 Bad Gateway: %v\n", err))
 			return
 		}
+		capture.recordResponseHeaders(resp)
+		resp.Body = capture.wrapResponseBody(resp.Body)
 
 		// The upstream leg may have negotiated HTTP/2; always frame the reply as HTTP/1.1.
 		resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
 		writeErr := resp.Write(tlsConn)
 		_ = resp.Body.Close()
+		capture.finish(start)
 		if writeErr != nil || req.Close || resp.Close || !req.ProtoAtLeast(1, 1) {
 			return
 		}
 	}
+}
+
+// relayStreamingHTTP1 handles WebSocket, SSE, gRPC and other upgrade requests on the
+// HTTP/1.x MITM path. Header ops and placeholder exchange are skipped; only the handshake
+// is recorded. For a 101 response the raw connection is relayed bidirectionally, which the
+// previous ReadRequest loop could not do because it closed resp.Body immediately.
+func (p *EgressProxy) relayStreamingHTTP1(br *bufio.Reader, clientConn net.Conn, transport *http.Transport, req *http.Request, sniHost, port, kind string) {
+	outReq, rej := p.prepareStreamingMITMRequest(req, sniHost, port)
+	if rej != nil {
+		_ = req.Body.Close()
+		_ = writeMITMErrorResponse(clientConn, rej.status, rej.body)
+		return
+	}
+	portNum := parsePortOr(port, 443)
+	resp, err := transport.RoundTrip(outReq)
+	if err != nil {
+		_ = req.Body.Close()
+		_ = writeMITMErrorResponse(clientConn, http.StatusBadGateway, fmt.Sprintf("502 Bad Gateway: %v\n", err))
+		return
+	}
+	route, _ := p.routeFor(sniHost)
+	auditHandshakeOnly(p.audit, req, sniHost, portNum, resp.StatusCode, resp.Header, route, kind)
+
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		// SSE and gRPC: ordinary response with a streamed body. Relay it incrementally.
+		resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
+		if err := resp.Write(clientConn); err != nil {
+			_ = resp.Body.Close()
+			_ = req.Body.Close()
+			return
+		}
+		_ = resp.Body.Close()
+		_ = req.Body.Close()
+		return
+	}
+
+	// 101 Switching Protocols: upstream body is a bidirectional raw stream.
+	upstream, ok := resp.Body.(io.ReadWriteCloser)
+	if !ok {
+		_ = resp.Body.Close()
+		_ = req.Body.Close()
+		return
+	}
+	if err := writeUpgradeResponse(clientConn, resp); err != nil {
+		_ = upstream.Close()
+		_ = req.Body.Close()
+		return
+	}
+	_ = req.Body.Close()
+	relayBidirectional(br, clientConn, upstream)
+}
+
+// prepareStreamingMITMRequest builds an upstream request for a streaming or upgrade
+// request. It preserves Upgrade/Connection/Sec-WebSocket-* headers and applies no
+// header ops, no placeholder exchange and no hop-by-hop stripping.
+func (p *EgressProxy) prepareStreamingMITMRequest(req *http.Request, sniHost, port string) (*http.Request, *mitmReject) {
+	if req.Host == "" {
+		return nil, &mitmReject{http.StatusMisdirectedRequest, "421 Misdirected Request: missing Host header\n"}
+	}
+	if normalizeHost(req.Host) != sniHost {
+		switch p.GetPolicy().SNIHostMismatchPolicy() {
+		case v1alpha1.SNIHostMismatchAllow, v1alpha1.SNIHostMismatchAudit:
+		default:
+			// reject is the only remaining resolved policy.
+			p.metrics.IncSNIHostMismatch("reject")
+			p.metrics.IncBlockedHost(req.Host)
+			return nil, &mitmReject{http.StatusMisdirectedRequest, "421 Misdirected Request: Host header does not match TLS SNI\n"}
+		}
+		// Forwarding targets req.Host, so the policy must be evaluated against it.
+		if !CheckEgressAllowed(p.GetPolicy(), normalizeHost(req.Host)) {
+			p.metrics.IncBlockedHost(req.Host)
+			return nil, &mitmReject{http.StatusForbidden, "403 Forbidden: egress to Host is denied by network policy\n"}
+		}
+	}
+	outURL := *req.URL
+	outURL.Scheme = "https"
+	outURL.Host = req.Host
+	outReq, err := http.NewRequestWithContext(req.Context(), req.Method, outURL.String(), req.Body)
+	if err != nil {
+		return nil, &mitmReject{http.StatusInternalServerError, "500 Internal Server Error\n"}
+	}
+	outReq.Header = req.Header.Clone()
+	outReq.Host = req.Host
+	outReq.ContentLength = req.ContentLength
+	return outReq, nil
+}
+
+// writeUpgradeResponse writes a 101 response header block to the client.
+func writeUpgradeResponse(w io.Writer, resp *http.Response) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "HTTP/1.1 %d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode))
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			fmt.Fprintf(&b, "%s: %s\r\n", k, v)
+		}
+	}
+	b.WriteString("\r\n")
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// relayBidirectional copies in both directions until either side closes.
+func relayBidirectional(clientReader *bufio.Reader, clientConn net.Conn, upstream io.ReadWriteCloser) {
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(upstream, clientReader)
+		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(clientConn, upstream)
+		done <- struct{}{}
+	}()
+	<-done
+	_ = clientConn.Close()
+	_ = upstream.Close()
+	<-done
+}
+
+// parsePortOr parses port as an int32, falling back to def.
+func parsePortOr(port string, def int32) int32 {
+	if n, err := strconv.ParseInt(strings.TrimSpace(port), 10, 32); err == nil && n > 0 && n <= 65535 {
+		return int32(n)
+	}
+	return def
 }
 
 // serveMITMH2 serves an already-handshaken client TLS connection that negotiated
@@ -918,12 +1227,21 @@ func (p *EgressProxy) serveMITMHTTP1(tlsConn *tls.Conn, upstreamTransport *http.
 // and placeholder-exchange checks as HTTP/1.1 before being relayed upstream.
 func (p *EgressProxy) serveMITMH2(tlsConn *tls.Conn, upstreamTransport *http.Transport, sniHost, port string) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if streaming, kind := isStreamingOrUpgrade(r); streaming {
+			p.serveMITMH2Streaming(w, r, upstreamTransport, sniHost, port, kind)
+			return
+		}
+
 		outReq, rej := p.prepareMITMRequest(r, sniHost, port)
 		if rej != nil {
 			http.Error(w, strings.TrimSuffix(rej.body, "\n"), rej.status)
 			return
 		}
 
+		route, _ := p.routeFor(sniHost)
+		capture := newAuditCapture(p.audit, r, sniHost, parsePortOr(port, 443), route)
+		outReq.Body = capture.wrapRequestBody(outReq.Body)
+		start := time.Now()
 		resp, err := upstreamTransport.RoundTrip(outReq)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("502 Bad Gateway: %v", err), http.StatusBadGateway)
@@ -937,6 +1255,8 @@ func (p *EgressProxy) serveMITMH2(tlsConn *tls.Conn, upstreamTransport *http.Tra
 			dst[k] = append([]string(nil), vs...)
 		}
 		w.WriteHeader(resp.StatusCode)
+		capture.recordResponseHeaders(resp)
+		resp.Body = capture.wrapResponseBody(resp.Body)
 
 		rc := http.NewResponseController(w)
 		_ = rc.Flush()
@@ -962,9 +1282,52 @@ func (p *EgressProxy) serveMITMH2(tlsConn *tls.Conn, upstreamTransport *http.Tra
 		for k, vs := range resp.Trailer {
 			dst[http.TrailerPrefix+k] = append([]string(nil), vs...)
 		}
+		capture.finish(start)
 	})
 
 	(&http2.Server{}).ServeConn(tlsConn, &http2.ServeConnOpts{Handler: handler})
+}
+
+// serveMITMH2Streaming relays a streaming or upgrade request on an h2 stream.
+// http2.Server does not support Hijacker, so this writes headers and copies the body
+// incrementally with Flush. RFC 8441 extended CONNECT is passed through as a stream.
+func (p *EgressProxy) serveMITMH2Streaming(w http.ResponseWriter, r *http.Request, transport *http.Transport, sniHost, port, kind string) {
+	outReq, rej := p.prepareStreamingMITMRequest(r, sniHost, port)
+	if rej != nil {
+		http.Error(w, strings.TrimSuffix(rej.body, "\n"), rej.status)
+		return
+	}
+	resp, err := transport.RoundTrip(outReq)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("502 Bad Gateway: %v", err), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	route, _ := p.routeFor(sniHost)
+	auditHandshakeOnly(p.audit, r, sniHost, parsePortOr(port, 443), resp.StatusCode, resp.Header, route, kind)
+
+	stripHopByHopHeaders(resp.Header)
+	dst := w.Header()
+	for k, vs := range resp.Header {
+		dst[k] = append([]string(nil), vs...)
+	}
+	w.WriteHeader(resp.StatusCode)
+
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			_ = rc.Flush()
+		}
+		if rerr != nil {
+			return
+		}
+	}
 }
 
 func writeMITMErrorResponse(w io.Writer, statusCode int, body string) error {
@@ -1031,15 +1394,40 @@ func (p *EgressProxy) dialUpstream(ctx context.Context, host, port string) (net.
 		return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", override)
 	}
 
-	proxyStr := p.upstreamProxy
-	if proxyStr == "" {
-		proxyStr = strings.TrimSpace(p.GetPolicy().UpstreamProxy)
-	}
-	if proxyStr != "" {
+	route, proxyStr := p.routeFor(h)
+	if route == routeProxy {
 		return dialViaHTTPProxy(ctx, proxyStr, hostPort)
 	}
 
 	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", hostPort)
+}
+
+// proxyRoute is the upstream route chosen for a host.
+type proxyRoute string
+
+const (
+	routeDirect proxyRoute = "direct"
+	routeProxy  proxyRoute = "proxy"
+	routeBypass proxyRoute = "bypass"
+)
+
+// routeFor decides how traffic to host leaves the sidecar. The Vault exchange
+// client never goes through this path; it dials the gateway directly.
+func (p *EgressProxy) routeFor(host string) (proxyRoute, string) {
+	policy := p.GetPolicy()
+	for _, pattern := range policy.ProxyBypassHosts {
+		if MatchHost(host, pattern) {
+			return routeBypass, ""
+		}
+	}
+	proxyStr := p.upstreamProxy
+	if proxyStr == "" {
+		proxyStr = strings.TrimSpace(policy.UpstreamProxy)
+	}
+	if proxyStr != "" {
+		return routeProxy, proxyStr
+	}
+	return routeDirect, ""
 }
 
 func dialViaHTTPProxy(ctx context.Context, proxyURLStr, targetHostPort string) (net.Conn, error) {
@@ -1089,7 +1477,10 @@ func (p *EgressProxy) shouldMITM(policy v1alpha1.NetworkPolicySpec, sniHost stri
 	if p.mitmCA == nil {
 		return false
 	}
-	if hostMatchesSecretBinding(policy, sniHost) || hostMatchesHeaderTransform(policy, sniHost) {
+	if policy.TrafficAudit != nil && policy.TrafficAudit.Enabled {
+		return true
+	}
+	if hostMatchesSecretBinding(policy, sniHost) || hostMatchesHeaderTransform(policy, sniHost) || hostMatchesHeaderOps(policy, sniHost) {
 		return true
 	}
 	p.mu.RLock()
@@ -1118,17 +1509,61 @@ func hostMatchesHeaderTransform(policy v1alpha1.NetworkPolicySpec, host string) 
 	return false
 }
 
-// applyHeaderTransforms overwrites configured headers on requests matching SNI host
-// before cpodref_ placeholder exchange runs.
-func applyHeaderTransforms(headers http.Header, policy v1alpha1.NetworkPolicySpec, host string) {
-	for _, ht := range policy.HeaderTransforms {
-		if !MatchHost(host, ht.Host) {
-			continue
-		}
-		for k, v := range ht.Headers {
-			headers.Set(k, v)
+// hostMatchesHeaderOps reports whether any headerOp would apply to host.
+func hostMatchesHeaderOps(policy v1alpha1.NetworkPolicySpec, host string) bool {
+	for _, op := range policy.HeaderOps {
+		if headerOpMatchesHost(op, host) {
+			return true
 		}
 	}
+	return false
+}
+
+// applyHeaderTransforms is retained as the legacy alias; new code uses ApplyHeaderOps.
+func applyHeaderTransforms(headers http.Header, policy v1alpha1.NetworkPolicySpec, host string) {
+	compiled, err := ValidateHeaderOps(policy.HeaderOps)
+	if err != nil {
+		compiled = nil
+		policy.HeaderOps = nil
+	}
+	ApplyHeaderOps(headers, policy, host, compiled)
+}
+
+// isStreamingOrUpgrade reports whether req must bypass header ops and body audit.
+// The handshake is still recorded. kind is exported as the record's protocol label.
+func isStreamingOrUpgrade(r *http.Request) (bool, string) {
+	if r.Header.Get("Upgrade") != "" ||
+		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") ||
+		r.Header.Get("Sec-WebSocket-Version") != "" {
+		return true, "upgrade"
+	}
+	if r.Method == http.MethodConnect && r.Header.Get(":protocol") != "" {
+		return true, "extended-connect"
+	}
+	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		return true, "sse"
+	}
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/grpc") {
+		return true, "grpc"
+	}
+	return false, ""
+}
+
+// protocolKind returns the protocol label for an audit record.
+func protocolKind(r *http.Request) string {
+	if kind := r.Proto; kind != "" {
+		return kind
+	}
+	return "http/1.1"
+}
+
+// applyHeaderOpsLocked reads one policy snapshot and applies header ops to headers.
+func (p *EgressProxy) applyHeaderOpsLocked(headers http.Header, host string) {
+	p.mu.RLock()
+	policy := p.policy
+	compiled := p.headerOpsCompiled
+	p.mu.RUnlock()
+	ApplyHeaderOps(headers, policy, host, compiled)
 }
 
 func isValidHeaderValue(v string) bool {

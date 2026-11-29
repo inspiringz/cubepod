@@ -15,6 +15,9 @@ type Metrics struct {
 	secretExchanges map[string]uint64
 	blockedHosts    map[string]uint64
 	mitmALPN        map[string]uint64
+	trafficLog      map[string]uint64
+	sniMismatch     map[string]uint64
+	streamingExempt map[string]uint64
 }
 
 type requestMetricKey struct {
@@ -29,7 +32,41 @@ func NewMetrics() *Metrics {
 		secretExchanges: make(map[string]uint64),
 		blockedHosts:    make(map[string]uint64),
 		mitmALPN:        make(map[string]uint64),
+		trafficLog:      make(map[string]uint64),
+		sniMismatch:     make(map[string]uint64),
+		streamingExempt: make(map[string]uint64),
 	}
+}
+
+// IncSNIHostMismatch increments cubepod_egress_sni_host_mismatch_total{decision}.
+func (m *Metrics) IncSNIHostMismatch(decision string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.sniMismatch[decision]++
+	m.mu.Unlock()
+}
+
+// IncStreamingExempt increments cubepod_egress_streaming_exempt_total{kind}.
+func (m *Metrics) IncStreamingExempt(kind string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.streamingExempt[kind]++
+	m.mu.Unlock()
+}
+
+// IncTrafficLog increments cubepod_egress_traffic_log_records_total{outcome}
+// where outcome is emitted, dropped, or error.
+func (m *Metrics) IncTrafficLog(outcome string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.trafficLog[outcome]++
+	m.mu.Unlock()
 }
 
 // IncRequest increments cubepod_egress_requests_total{mode, decision}.
@@ -143,6 +180,33 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for i, k := range alpnKeys {
 		alpnVals[i] = m.mitmALPN[k]
 	}
+	trafficKeys := make([]string, 0, len(m.trafficLog))
+	for k := range m.trafficLog {
+		trafficKeys = append(trafficKeys, k)
+	}
+	sort.Strings(trafficKeys)
+	trafficVals := make([]uint64, len(trafficKeys))
+	for i, k := range trafficKeys {
+		trafficVals[i] = m.trafficLog[k]
+	}
+	sniKeys := make([]string, 0, len(m.sniMismatch))
+	for k := range m.sniMismatch {
+		sniKeys = append(sniKeys, k)
+	}
+	sort.Strings(sniKeys)
+	sniVals := make([]uint64, len(sniKeys))
+	for i, k := range sniKeys {
+		sniVals[i] = m.sniMismatch[k]
+	}
+	exemptKeys := make([]string, 0, len(m.streamingExempt))
+	for k := range m.streamingExempt {
+		exemptKeys = append(exemptKeys, k)
+	}
+	sort.Strings(exemptKeys)
+	exemptVals := make([]uint64, len(exemptKeys))
+	for i, k := range exemptKeys {
+		exemptVals[i] = m.streamingExempt[k]
+	}
 	m.mu.RUnlock()
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -170,6 +234,24 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("# TYPE cubepod_egress_mitm_alpn_total counter\n")
 	for i, k := range alpnKeys {
 		fmt.Fprintf(&b, "cubepod_egress_mitm_alpn_total{proto=%q} %d\n", k, alpnVals[i])
+	}
+
+	b.WriteString("# HELP cubepod_egress_traffic_log_records_total Audit records by outcome.\n")
+	b.WriteString("# TYPE cubepod_egress_traffic_log_records_total counter\n")
+	for i, k := range trafficKeys {
+		fmt.Fprintf(&b, "cubepod_egress_traffic_log_records_total{outcome=%q} %d\n", k, trafficVals[i])
+	}
+
+	b.WriteString("# HELP cubepod_egress_sni_host_mismatch_total SNI vs Host mismatches by decision.\n")
+	b.WriteString("# TYPE cubepod_egress_sni_host_mismatch_total counter\n")
+	for i, k := range sniKeys {
+		fmt.Fprintf(&b, "cubepod_egress_sni_host_mismatch_total{decision=%q} %d\n", k, sniVals[i])
+	}
+
+	b.WriteString("# HELP cubepod_egress_streaming_exempt_total Requests exempted from header ops by kind.\n")
+	b.WriteString("# TYPE cubepod_egress_streaming_exempt_total counter\n")
+	for i, k := range exemptKeys {
+		fmt.Fprintf(&b, "cubepod_egress_streaming_exempt_total{kind=%q} %d\n", k, exemptVals[i])
 	}
 
 	_, _ = w.Write([]byte(b.String()))
