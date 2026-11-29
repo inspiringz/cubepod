@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -71,6 +72,9 @@ func main() {
 		allowedHosts        = flag.String("allowed-hosts", "", "Comma-separated list of allowed host patterns")
 		deniedHosts         = flag.String("denied-hosts", "", "Comma-separated list of denied host patterns")
 		defaultAllow        = flag.Bool("default-allow", false, "Whether default egress policy action is Allow")
+		recorderURL         = flag.String("recorder-url", "", "Audit recorder URL (https). Per-policy trafficAudit.enabled must also be true")
+		recorderCertDir     = flag.String("recorder-cert-dir", "", "Directory with tls.crt, tls.key, ca.crt for recorder mTLS")
+		recorderServerName  = flag.String("recorder-server-name", "", "Optional TLS server name override for the recorder")
 	)
 	flag.Parse()
 
@@ -90,6 +94,16 @@ func main() {
 	}
 	*policyFile = envOrDefault(*policyFile, "CUBEPOD_POLICY_FILE", "")
 	*upstreamProxy = envOrDefault(*upstreamProxy, "CUBEPOD_UPSTREAM_PROXY", "")
+	*recorderURL = envOrDefault(*recorderURL, "CUBEPOD_RECORDER_URL", "")
+	*recorderCertDir = envOrDefault(*recorderCertDir, "CUBEPOD_RECORDER_CERT_DIR", "/etc/cubepod/recorder/certs")
+	if *recorderCertDir == "/etc/cubepod/recorder/certs" {
+		// The dedicated recorder secret is optional: when absent, fall back to the
+		// sandbox's own egress mTLS material (same root CA, CN = sandboxID).
+		if _, statErr := os.Stat(filepath.Join(*recorderCertDir, "tls.crt")); statErr != nil && *certFile != "" {
+			*recorderCertDir = filepath.Dir(*certFile)
+		}
+	}
+	*recorderServerName = envOrDefault(*recorderServerName, "CUBEPOD_RECORDER_SERVER_NAME", "")
 	*upstreamDNS = envOrDefault(*upstreamDNS, "CUBEPOD_UPSTREAM_DNS", "")
 	*transparentHTTPAddr = envOrDefault(*transparentHTTPAddr, "CUBEPOD_TRANSPARENT_HTTP_ADDR", "")
 	*transparentTLSAddr = envOrDefault(*transparentTLSAddr, "CUBEPOD_TRANSPARENT_TLS_ADDR", "")
@@ -218,6 +232,7 @@ func main() {
 		UpstreamRootCAs: upstreamRootCAs,
 		UpstreamProxy:   *upstreamProxy,
 	})
+	proxy.ConfigureAudit(buildAuditEmitter(policy, *sandboxID, *recorderURL, *recorderCertDir, *recorderServerName, proxy.MetricsRegistry()))
 
 	httpSrv := &http.Server{
 		Addr:    *addr,
@@ -323,4 +338,34 @@ func main() {
 	for _, srv := range servers {
 		_ = srv.Shutdown(shutdownCtx)
 	}
+	if e := proxy.Audit(); e != nil {
+		e.Stop()
+	}
+}
+
+// buildAuditEmitter constructs the audit emitter from the policy's trafficAudit block.
+// Returns nil when audit is disabled or not configured.
+func buildAuditEmitter(policy v1alpha1.NetworkPolicySpec, sandboxID, recorderURL, certDir, serverName string, metrics *egress.Metrics) *egress.AuditEmitter {
+	if policy.TrafficAudit == nil || !policy.TrafficAudit.Enabled {
+		return nil
+	}
+	if recorderURL == "" {
+		slog.Error("trafficAudit.enabled requires a recorder URL (--recorder-url or CUBEPOD_RECORDER_URL)")
+		os.Exit(1)
+	}
+	recorderTLS, err := egress.RecorderTLSConfig(certDir)
+	if err != nil {
+		slog.Error("failed to load recorder mTLS material", "dir", certDir, "err", err)
+		os.Exit(1)
+	}
+	if serverName != "" {
+		recorderTLS.ServerName = serverName
+	}
+	return egress.NewAuditEmitter(egress.AuditConfig{
+		Enabled:       true,
+		RecorderURL:   recorderURL,
+		RecordBodies:  policy.TrafficAudit.AuditRecordBodies(),
+		MaxBodyBytes:  policy.TrafficAudit.MaxBodyBytes,
+		RedactHeaders: policy.TrafficAudit.RedactHeaders,
+	}, sandboxID, &http.Client{Transport: &http.Transport{TLSClientConfig: recorderTLS}}, metrics)
 }
