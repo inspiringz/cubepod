@@ -128,6 +128,7 @@ jobs:
           # npm and helm both produce cubepod-<ver>.tgz; keep them apart.
           mv "${DIST_DIR}/cubepod-"*".tgz" "${DIST_DIR}/cubepod-sdk-typescript-${TAG_NAME#v}.tgz"
 
+          find "${DIST_DIR}" -maxdepth 2 | sort
           cd "${DIST_DIR}"
           # Checksum everything except the checksum file itself.
           find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
@@ -327,10 +328,14 @@ jobs:
           CHART_VERSION: ${{ needs.release-binaries.outputs.chart_version }}
         run: |
           set -euo pipefail
-          ls -la dist
+          # Artifacts may nest one directory level depending on how each
+          # upload spelled its path; flatten to dist/flat before uploading.
+          mkdir -p dist/flat
+          find dist -mindepth 1 -maxdepth 3 -type f ! -path 'dist/flat/*' -exec mv -t dist/flat/ {} +
+          ls -la dist/flat
           NOTES="$(mktemp -d)/RELEASE_NOTES.md"
-          CHANGES="$(cat dist/CHANGES.md 2>/dev/null || echo '_No change list available._')"
-          rm -f dist/CHANGES.md
+          CHANGES="$(cat dist/flat/CHANGES.md 2>/dev/null || echo '_No change list available._')"
+          rm -f dist/flat/CHANGES.md
           {
             echo "CubePod fork release \`${RELEASE_TAG}\`"
             echo
@@ -341,7 +346,7 @@ jobs:
             echo '  --namespace cubepod-system --create-namespace'
             echo '```'
             echo '```'
-            cat dist/release-manifest-*.yaml || true
+            cat dist/flat/release-manifest-*.yaml || true
             echo '```'
             echo
             echo "$CHANGES"
@@ -357,8 +362,8 @@ jobs:
           } > "$NOTES"
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release edit "${RELEASE_TAG}" --title "CubePod ${RELEASE_TAG}" --notes-file "$NOTES" --prerelease
-            gh release upload "${RELEASE_TAG}" dist/* --clobber
+            gh release upload "${RELEASE_TAG}" dist/flat/* --clobber
           else
-            gh release create "${RELEASE_TAG}" dist/* --verify-tag --prerelease \
+            gh release create "${RELEASE_TAG}" dist/flat/* --verify-tag --prerelease \
               --title "CubePod ${RELEASE_TAG}" --notes-file "$NOTES"
           fi
