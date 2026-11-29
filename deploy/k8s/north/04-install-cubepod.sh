@@ -5,9 +5,12 @@
 #   CUBEPOD_IMAGE_SOURCE=local     (default) Build images on this workstation,
 #                                  docker save | ssh | ctr import into the node,
 #                                  then install with pullPolicy: Never.
-#   CUBEPOD_IMAGE_SOURCE=registry  Images are pulled from a public registry.
-#                                  (default ghcr.io/cubeplexai/cubepod-*:<CUBEPOD_IMAGE_TAG>,
-#                                  override with CUBEPOD_IMAGE_REGISTRY / CUBEPOD_IMAGE_OWNER)
+#   CUBEPOD_IMAGE_SOURCE=registry  Install the published OCI chart and pull the
+#                                  release images. Default: the fork's chart
+#                                  oci://ghcr.io/inspiringz/charts/cubepod:<version>
+#                                  and ghcr.io/inspiringz/cubepod-*:<tag>. Override
+#                                  with CUBEPOD_IMAGE_REGISTRY / CUBEPOD_IMAGE_OWNER /
+#                                  CUBEPOD_IMAGE_TAG (tag: v0.8.1-fork.N).
 #
 # Env (local source):
 #   CUBEPOD_NODE_SSH=user@host      SSH target for ctr import (default: none, images must
@@ -23,14 +26,14 @@ export KUBECONFIG="${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
 SOURCE="${CUBEPOD_IMAGE_SOURCE:-local}"
 TAG="${CUBEPOD_IMAGE_TAG:-dev}"
 IMAGE_REGISTRY="${CUBEPOD_IMAGE_REGISTRY:-ghcr.io}"
-IMAGE_OWNER="${CUBEPOD_IMAGE_OWNER:-cubeplexai}"
+IMAGE_OWNER="${CUBEPOD_IMAGE_OWNER:-inspiringz}"
 NODE_SSH="${CUBEPOD_NODE_SSH:-}"
 RELEASE="${CUBEPOD_RELEASE:-cubepod}"
 NS="${CUBEPOD_NAMESPACE:-cubepod-system}"
 EXTRA_VALUES="${CUBEPOD_EXTRA_VALUES:-}"
 
 if [[ "$SOURCE" == "registry" ]]; then
-  [[ "$TAG" == "dev" ]] && TAG="v0.8.1"
+  [[ "$TAG" == "dev" ]] && TAG="v0.8.1-fork.1"
   echo "Using public images ${IMAGE_REGISTRY}/${IMAGE_OWNER}/cubepod-*:${TAG}"
   VALUES=()   # values.yaml pins cubepod-local; start from chart defaults instead
 elif [[ "$SOURCE" == "local" ]]; then
@@ -47,9 +50,15 @@ elif [[ "$SOURCE" == "local" ]]; then
   fi
 fi
 
-echo "Packaging chart"
-CHART="$(mktemp -d)/cubepod.tgz"
-helm package "${REPO}/deploy/helm/cubepod" --destination "$(dirname "$CHART")" >/dev/null
+if [[ "$SOURCE" == "registry" ]]; then
+  CHART="oci://${IMAGE_REGISTRY}/${IMAGE_OWNER}/charts/cubepod"
+  CHART_VERSION="${CUBEPOD_CHART_VERSION:-${TAG#v}}"
+else
+  echo "Packaging chart"
+  CHART="$(mktemp -d)/cubepod.tgz"
+  CHART_VERSION=""
+  helm package "${REPO}/deploy/helm/cubepod" --destination "$(dirname "$CHART")" >/dev/null
+fi
 
 # cubepod-workloads is managed by the chart, but Helm's three-way merge does not
 # recreate it if someone deleted it outside of a release. Make sure it exists.
@@ -95,10 +104,16 @@ YAML
 fi
 
 echo "Installing CubePod release ${RELEASE} (${SOURCE} images, tag ${TAG})"
-helm upgrade --install "${RELEASE}" "$CHART" \
-  --namespace "${NS}" --create-namespace \
-  -f "${VALUES[@]}" --wait --timeout 5m
-[[ -n "${TAG_OVERRIDE:-}" ]] && rm -f "$TAG_OVERRIDE"
+if [[ -n "$CHART_VERSION" ]]; then
+  helm upgrade --install "${RELEASE}" "$CHART" --version "$CHART_VERSION" \
+    --namespace "${NS}" --create-namespace \
+    -f "${VALUES[@]}" --wait --timeout 5m
+else
+  helm upgrade --install "${RELEASE}" "$CHART" \
+    --namespace "${NS}" --create-namespace \
+    -f "${VALUES[@]}" --wait --timeout 5m
+fi
+if [[ -n "${TAG_OVERRIDE:-}" ]]; then rm -f "$TAG_OVERRIDE"; fi
 
 kubectl -n "${NS}" get pods
 echo "Gateway NodePort:"; kubectl -n "${NS}" get svc cubepod-gateway

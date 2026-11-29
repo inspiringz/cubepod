@@ -58,6 +58,11 @@ sed_i "s/^appVersion: .*/appVersion: \"${chart_version}\"/" deploy/helm/cubepod/
 sed_i "s#ghcr.io/cubeplexai/cubepod-\([a-z-]*\):v0\.8\.1#ghcr.io/${owner}/cubepod-\1:${tag}#g" deploy/helm/cubepod/values.yaml
 sed_i "s#ghcr.io/cubeplexai/cubepod-\([a-z-]*\):v0\.8\.1#ghcr.io/${owner}/cubepod-\1:${tag}#g" deploy/helm/cubepod/templates/_helpers.tpl
 sed_i 's/tag: "v0\.8\.1"/tag: "'"${tag}"'"/g' deploy/helm/cubepod/values.yaml
+# Split-form image references: registry/repository/tag are separate keys.
+sed_i "s#repository: \"cubeplexai/cubepod-#repository: \"${owner}/cubepod-#g" deploy/helm/cubepod/values.yaml
+sed_i "s#^  repository: \"cubeplexai\"#  repository: \"${owner}\"#" deploy/helm/cubepod/values.yaml
+sed_i 's#($img.repository | default "cubeplexai/cubepod-egress")#($img.repository | default "'"${owner}"'/cubepod-egress")#' deploy/helm/cubepod/templates/_helpers.tpl
+sed_i 's#($img.tag | default "v0\.8\.1")#($img.tag | default "'"${tag}"'")#' deploy/helm/cubepod/templates/_helpers.tpl
 
 # Go default image references + binary version
 sed_i "s#ghcr.io/cubeplexai/cubepod-\([a-z-]*\):v0\.8\.1#ghcr.io/${owner}/cubepod-\1:${tag}#g" \

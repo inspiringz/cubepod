@@ -84,7 +84,7 @@ sudo bash deploy/k8s/north/05-verify.sh
 
 ### `04-install-cubepod.sh`
 - `CUBEPOD_IMAGE_SOURCE=local`（默认）：本机 `docker build` 5 个镜像 → `docker save | ssh | ctr -n k8s.io images import` → helm 用 `pullPolicy: Never`
-- `CUBEPOD_IMAGE_SOURCE=registry`：不构建，直接用 fork release 发布到 GHCR 的镜像，例如 `CUBEPOD_IMAGE_SOURCE=registry CUBEPOD_IMAGE_OWNER=inspiringz CUBEPOD_IMAGE_TAG=v0.8.1-fork.1`（`CUBEPOD_IMAGE_TAG` 为 `dev` 时 helm 默认拉 `ghcr.io/cubeplexai/cubepod-*`，即上游镜像，不含本 fork 的 egress 改动）
+- `CUBEPOD_IMAGE_SOURCE=registry`：不构建、不打包本地 chart，直接安装 fork 发布的 OCI chart 并拉取 release 镜像（`oci://ghcr.io/inspiringz/charts/cubepod` + `ghcr.io/inspiringz/cubepod-*:v0.8.1-fork.N`），例如 `CUBEPOD_IMAGE_SOURCE=registry CUBEPOD_IMAGE_TAG=v0.8.1-fork.1`；可用 `CUBEPOD_IMAGE_OWNER` / `CUBEPOD_IMAGE_REGISTRY` / `CUBEPOD_CHART_VERSION` 覆盖
 - 自动确保 `cubepod-workloads` namespace 存在（Helm 三向合并不会重建被外部删除的 namespace）
 - `CUBEPOD_IMAGE_TAG` 非 `dev` 时自动覆盖各组件 tag
 - 发布新镜像版本见 [docs/fork-releasing.md](../../../docs/fork-releasing.md)
