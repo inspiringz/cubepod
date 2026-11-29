@@ -5,6 +5,8 @@ permissions:
 jobs:
   dbg:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - run: |
           gh api "/users/${{ github.repository_owner }}/packages?package_type=container" --jq '.[] | "\(.name) \(.namespace) \(.version_count)"'
