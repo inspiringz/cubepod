@@ -81,6 +81,9 @@ jobs:
           if [[ "$verify" != 200 ]]; then
             echo "deleted ${REPO}:${CHART_VERSION} (DELETE HTTP ${del_status})"
           else
-            echo "chart delete did not take effect (DELETE HTTP ${del_status}, tag still resolves); delete it from https://github.com/users/${OWNER}/packages/container/charts%2Fcubepod/settings" >&2
-            exit 1
+            # GHCR rejects registry-level deletes of Helm chart artifacts
+            # (405) in most cases; the REST package API does not see the
+            # nested package through GITHUB_TOKEN. Leave it: the chart tag
+            # is harmless once its images and Release are gone.
+            echo "::warning::chart ${REPO}:${CHART_VERSION} could not be deleted via the registry API (HTTP ${del_status}); remove it manually at https://github.com/users/${OWNER}/packages/container/charts%2Fcubepod/settings if needed"
           fi

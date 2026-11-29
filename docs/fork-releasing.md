@@ -114,9 +114,12 @@ tag. Never move or overwrite an existing tag; cut the next `-fork.<n>`.
 Only while nobody outside the fork depends on the tag (early fork builds, or a
 chart/image that is wrong enough to break installs). Actions → **Retract
 release** → Run workflow → enter the tag. It deletes the GitHub Release and
-the tag's versions of the six `cubepod-*` images plus `charts/cubepod` from
-GHCR; the git tag is left in place (delete it by hand if it should never be
-fetched again). Once a tag has consumers, do not retract it — release the next
+the tag's versions of the six `cubepod-*` images from GHCR. The Helm chart
+tag usually cannot be deleted through the registry API (GHCR returns 405 for
+chart artifacts); the workflow warns and leaves it — remove it by hand at
+`https://github.com/users/<owner>/packages/container/charts%2Fcubepod/settings`
+if it matters. The git tag is left in place (delete it by hand if it should
+never be fetched again). Once a tag has consumers, do not retract it — release the next
 `-fork.<n>` instead.
 
 ## How versions are injected
