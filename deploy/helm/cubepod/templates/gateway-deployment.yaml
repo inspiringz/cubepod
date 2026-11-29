@@ -40,7 +40,7 @@ spec:
       {{- $ctxBackend := include "cubepod.contextStoreBackend" . }}
       {{- $s3Env := include "cubepod.s3ContextEnv" . }}
       {{- $hasEnv := true }}
-      {{- $hasVolumes := or $volumesActive .Values.egress.caSecretName .Values.gateway.persistence.enabled }}
+      {{- $hasVolumes := or $volumesActive (and .Values.egress.caSecretName .Values.egress.upstreamCAEnabled) .Values.gateway.persistence.enabled }}
       containers:
         - name: gateway
           image: "{{ .Values.gateway.image.registry }}/{{ .Values.gateway.image.repository }}:{{ .Values.gateway.image.tag }}"
@@ -49,6 +49,12 @@ spec:
             - "--addr=:{{ .Values.gateway.port }}"
             - "--namespace={{ .Values.controller.workloadNamespace }}"
             - "--storage-class={{ .Values.storage.storageClassName }}"
+            {{- if .Values.storage.rootfsSize }}
+            - "--default-rootfs-size={{ .Values.storage.rootfsSize }}"
+            {{- end }}
+            {{- if .Values.storage.workspaceSize }}
+            - "--default-workspace-size={{ .Values.storage.workspaceSize }}"
+            {{- end }}
             - "--volume-mode={{ .Values.storage.volumeMode }}"
             - "--runtime-class={{ .Values.runtime.runtimeClassName }}"
             - "--podd-image={{ .Values.runtime.poddInjectorImage }}"
@@ -65,6 +71,12 @@ spec:
             {{- end }}
             - "--e2b-template-api={{ include "cubepod.boolDefaultTrue" $fg.e2bTemplateAPI }}"
             - "--feature-gate={{ include "cubepod.featureGatesCSV" . }}"
+            {{- if .Values.egress.auditRecorderSecret }}
+            - "--egress-audit-recorder-secret={{ .Values.egress.auditRecorderSecret }}"
+            {{- end }}
+            {{- if .Values.egress.recorder.serverHosts }}
+            - "--recorder-server-hosts={{ .Values.egress.recorder.serverHosts }}"
+            {{- end }}
             {{- $nfs := ((.Values.volumes).nfs | default dict) }}
             - "--volume-nfs-service={{ include "cubepod.fullname" . }}-volume-nfs"
             - "--volume-nfs-namespace={{ .Release.Namespace }}"

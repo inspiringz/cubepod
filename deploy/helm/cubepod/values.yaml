@@ -13,21 +13,35 @@ runtime:
   poddInjectionMode: "initContainer"
   # Host directory mounted read-only at /opt/cubepod/bin when runtime.poddInjectionMode is "hostPath" (Added in v0.8.1)
   poddHostPath: "/var/lib/cubepod/bin/active"
-  # Default workload sandbox image (clean OS/tooling image without podd baked in)
-  defaultSandboxImage: "ghcr.io/cubeplexai/cubeplex-sandbox:v0.4.0"
+  # Default workload sandbox image (clean OS/tooling image without podd baked in).
+  # Every seeded PodTemplate (cubeplex-ubuntu24-desktop, ubuntu-24-04, debian-12
+  # and their aliases) resolves to this image, so swapping it here re-points all
+  # of them at once. Existing PodTemplate objects in the cluster are not
+  # overwritten; patch their spec.image to migrate.
+  # *Changed in vNEXT*: seeded templates previously hard-coded three different
+  # images; now they all follow this value.
+  defaultSandboxImage: "ghcr.io/cubeplexai/cubepod-sandbox:v0.8.1"
   # Optional single imagePullSecret name attached to sandbox Pods (when templateBuild.registry.pullSecret is unset)
   templatePullSecret: ""
 
 storage:
-  # SPDK NVMe-oF Raw Block StorageClass (Longhorn V2 or OpenEBS Mayastor) or Filesystem
+  # Raw Block StorageClass (Longhorn V2, OpenEBS LVM-LocalPV, ...) or a Filesystem class.
   storageClassName: "longhorn-v2-block-thin"
   volumeMode: "Block" # "Block" or "Filesystem"
-  rootfsSize: "10Gi"
-  workspaceSize: "20Gi"
+  # Default PVC sizes for seeded templates and for E2B-built templates that do
+  # not carry their own storage block. A template that sets spec.storage.* keeps
+  # its own values. *(Changed in vNEXT)*: wired to --default-rootfs-size /
+  # --default-workspace-size (previously this key was not consumed by the chart)
+  # and defaults lowered from 10Gi/20Gi to 3Gi/5Gi.
+  rootfsSize: "3Gi"
+  workspaceSize: "5Gi"
 
 warmPool:
   enabled: true
-  replicas: 3
+  # *(Changed in vNEXT)*: default lowered from 3 to 1 so a small test cluster
+  # (e.g. a 40Gi LVM volume group at 3Gi/5Gi per sandbox) is not exhausted by
+  # standbys before the first real sandbox is created.
+  replicas: 1
 
 gateway:
   replicaCount: 2
@@ -107,10 +121,22 @@ egress:
     tag: "v0.8.1"
   port: 18080
   exchangeUrl: "https://cubeplex-backend.cubeplex.svc:8443/api/v1/internal/egress/exchange"
-  # Optional existing Secret in the release namespace containing ca.crt and ca.key for egress mTLS
-  caSecretName: ""
+  # Kubernetes Secret in the workload namespace that persists the egress root CA
+  # (ca.crt / ca.key). When the Secret exists its CA is loaded; otherwise the
+  # gateway mints one and persists it on first start. Leaving this empty makes the
+  # CA ephemeral (lost on every gateway restart) and is only suitable for tests.
+  caSecretName: "cubepod-egress-ca"
   # Mount ca.crt as CUBEPOD_EGRESS_UPSTREAM_CA_FILE into egress sidecars
   upstreamCAEnabled: false
+  # Kubernetes Secret holding tls.crt, tls.key and ca.crt for the egress sidecar's
+  # mTLS connection to the traffic recorder (CEP-0032). Optional: when empty, each
+  # sidecar reuses its own sandbox mTLS certificate (same egress CA, CN = sandboxID).
+  auditRecorderSecret: ""
+  recorder:
+    # DNS names the recorder server certificate is issued for (comma separated).
+    # The certificate is minted by the egress CA and stored in <caSecretName>-recorder.
+    # Mount that Secret into the recorder. Leave empty to bring your own.
+    serverHosts: ""
 
 secrets:
   enabled: true
@@ -145,6 +171,10 @@ featureGates:
   # proven on real Kata Firecracker with both official SDKs. Kata FC guests need a
   # kernel with built-in NFSv3 (see deploy/k8s/kata/guest-kernel/fc-nfs1.pin.json).
   firecrackerVolumeNFS: true
+  # Egress upstream proxy, full HTTP(S) traffic audit, and header operations
+  # (CEP-0032). Default on; the per-sandbox networkPolicy fields are still opt-in.
+  # Set false to reject any sandbox spec carrying trafficAudit or headerOps.
+  egressProxyAudit: true
 
 templateBuild:
   enabled: false

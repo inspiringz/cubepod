@@ -12,13 +12,41 @@ class NetworkEgressRule(TypedDict):
     target: str
 
 
+class HeaderOp(TypedDict, total=False):
+    """Ordered request-header operation applied by the egress sidecar."""
+
+    name: str
+    action: Literal["add", "set", "del", "replace"] | str
+    header: str
+    value: str
+    matchRegex: str
+    matchHosts: list[str]
+    bypassHosts: list[str]
+
+
+class TrafficAuditConfig(TypedDict, total=False):
+    """HTTP/HTTPS traffic recording configuration."""
+
+    enabled: bool
+    recorderUrl: str
+    recordBodies: bool
+    maxBodyBytes: int
+    interceptPorts: list[int]
+    nonHttpPolicy: Literal["passthrough", "block"] | str
+    redactHeaders: list[str]
+
+
 class NetworkPolicySpec(TypedDict, total=False):
     defaultAction: Literal["allow", "deny", "Allow", "Deny"] | str
     allowHosts: list[str]
     denyHosts: list[str]
     egress: list[NetworkEgressRule]
     upstreamProxy: str
+    proxyBypassHosts: list[str]
     secretBindings: list[dict[str, Any]]
+    headerOps: list[HeaderOp]
+    trafficAudit: TrafficAuditConfig
+    sniHostMismatch: Literal["reject", "allow", "audit"] | str
 
 
 _TERMINAL_STATES = frozenset({"stopped", "terminated", "failed", "killed", "succeed"})

@@ -123,14 +123,14 @@ Egress CA environment variables when egress.caSecretName is configured
 {{- define "cubepod.egressCAEnv" -}}
 {{- $egress := .Values.egress | default dict -}}
 {{- if $egress.caSecretName }}
-- name: CUBEPOD_EGRESS_CA_CERT
-  value: "/etc/cubepod-egress-ca/ca.crt"
-- name: CUBEPOD_EGRESS_CA_KEY
-  value: "/etc/cubepod-egress-ca/ca.key"
+- name: CUBEPOD_EGRESS_CA_SECRET_NAME
+  value: {{ $egress.caSecretName | quote }}
+- name: CUBEPOD_EGRESS_CA_SECRET_NAMESPACE
+  value: {{ $.Release.Namespace | quote }}
+{{- end }}
 {{- if $egress.upstreamCAEnabled }}
 - name: CUBEPOD_EGRESS_UPSTREAM_CA_FILE
   value: "/etc/cubepod-egress-ca/ca.crt"
-{{- end }}
 {{- end }}
 {{- end }}
 
@@ -139,7 +139,7 @@ Egress CA volumeMount when egress.caSecretName is configured
 */}}
 {{- define "cubepod.egressCAVolumeMount" -}}
 {{- $egress := .Values.egress | default dict -}}
-{{- if $egress.caSecretName }}
+{{- if and $egress.caSecretName $egress.upstreamCAEnabled }}
 - name: cubepod-egress-ca
   mountPath: /etc/cubepod-egress-ca
   readOnly: true
@@ -151,7 +151,7 @@ Egress CA volume when egress.caSecretName is configured
 */}}
 {{- define "cubepod.egressCAVolume" -}}
 {{- $egress := .Values.egress | default dict -}}
-{{- if $egress.caSecretName }}
+{{- if and $egress.caSecretName $egress.upstreamCAEnabled }}
 - name: cubepod-egress-ca
   secret:
     secretName: {{ $egress.caSecretName | quote }}
@@ -210,7 +210,7 @@ false
 
 {{- define "cubepod.featureGatesCSV" -}}
 {{- $fg := .Values.featureGates | default dict -}}
-{{- printf "E2BTemplateAPI=%s,TransparentEgress=%s,DesktopStack=%s,StatelessGatewayHA=%s,E2BFilesystemWatch=%s,E2BSecretsAPI=%s,SandboxEventsAndWebhooks=%s,K8sVolumeMounts=%s,BlockWorkspaceVolumes=%s,FirecrackerVolumeNFS=%s" (include "cubepod.boolDefaultTrue" $fg.e2bTemplateAPI) (include "cubepod.transparentEgressEnabled" .) (include "cubepod.boolDefaultTrue" $fg.desktopStack) (include "cubepod.boolDefaultTrue" $fg.statelessGatewayHA) (include "cubepod.boolDefaultTrue" $fg.e2bFilesystemWatch) (include "cubepod.boolDefaultTrue" $fg.e2bSecretsAPI) (include "cubepod.boolDefaultTrue" $fg.sandboxEventsAndWebhooks) (include "cubepod.k8sVolumeMountsEnabled" .) (include "cubepod.boolDefaultTrue" $fg.blockWorkspaceVolumes) (include "cubepod.firecrackerVolumeNFSEnabled" .) -}}
+{{- printf "E2BTemplateAPI=%s,TransparentEgress=%s,DesktopStack=%s,StatelessGatewayHA=%s,E2BFilesystemWatch=%s,E2BSecretsAPI=%s,SandboxEventsAndWebhooks=%s,K8sVolumeMounts=%s,BlockWorkspaceVolumes=%s,FirecrackerVolumeNFS=%s,EgressProxyAudit=%s" (include "cubepod.boolDefaultTrue" $fg.e2bTemplateAPI) (include "cubepod.transparentEgressEnabled" .) (include "cubepod.boolDefaultTrue" $fg.desktopStack) (include "cubepod.boolDefaultTrue" $fg.statelessGatewayHA) (include "cubepod.boolDefaultTrue" $fg.e2bFilesystemWatch) (include "cubepod.boolDefaultTrue" $fg.e2bSecretsAPI) (include "cubepod.boolDefaultTrue" $fg.sandboxEventsAndWebhooks) (include "cubepod.k8sVolumeMountsEnabled" .) (include "cubepod.boolDefaultTrue" $fg.blockWorkspaceVolumes) (include "cubepod.firecrackerVolumeNFSEnabled" .) (include "cubepod.boolDefaultTrue" $fg.egressProxyAudit) -}}
 {{- end }}
 
 {{/*

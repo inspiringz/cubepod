@@ -32,13 +32,58 @@ export interface NetworkEgressRule {
   target: string;
 }
 
+export interface HeaderOp {
+  /** Optional rule name for metrics and troubleshooting. */
+  name?: string;
+  /**
+   * add appends a value, set replaces all values (or adds when absent),
+   * del removes the header, replace rewrites matching values via matchRegex.
+   */
+  action: 'add' | 'set' | 'del' | 'replace';
+  header: string;
+  /** Value for add/set/replace. */
+  value?: string;
+  /** Only values matching this regex are rewritten by replace. */
+  matchRegex?: string;
+  /** Apply only when the target host matches one of these patterns. */
+  matchHosts?: string[];
+  /** Skip when the target host matches one of these patterns. */
+  bypassHosts?: string[];
+}
+
+export interface TrafficAuditConfig {
+  enabled: boolean;
+  /** https:// URL of the recorder ingest endpoint. Required when enabled. */
+  recorderUrl?: string;
+  /** Record request/response bodies. Default true. */
+  recordBodies?: boolean;
+  /** Max bytes captured per body (0..8388608). Default 1048576. */
+  maxBodyBytes?: number;
+  /** Extra TCP ports transparently intercepted as HTTPS. Default [80, 443]. */
+  interceptPorts?: number[];
+  /** What to do with non-HTTP traffic on intercepted ports. Default 'passthrough'. */
+  nonHttpPolicy?: 'passthrough' | 'block';
+  /** Header names to redact. Default: none (all headers recorded). */
+  redactHeaders?: string[];
+}
+
 export interface NetworkPolicySpec {
   defaultAction?: 'Allow' | 'Deny';
   allowHosts?: string[];
   denyHosts?: string[];
   egress?: NetworkEgressRule[];
   upstreamProxy?: string;
+  /** Hosts that bypass upstreamProxy and connect directly. */
+  proxyBypassHosts?: string[];
   secretBindings?: SecretBinding[];
+  /** Ordered request-header operations. Appended to template-level headerOps. */
+  headerOps?: HeaderOp[];
+  /** @deprecated Prefer headerOps. */
+  headerTransforms?: Array<{ host: string; headers: Record<string, string> }>;
+  /** HTTP/HTTPS traffic recording. */
+  trafficAudit?: TrafficAuditConfig;
+  /** SNI vs Host mismatch handling. Default 'allow'. */
+  sniHostMismatch?: 'reject' | 'allow' | 'audit';
 }
 
 export interface CreateSandboxOptions extends RequestOptions {

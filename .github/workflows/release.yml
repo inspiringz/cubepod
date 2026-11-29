@@ -284,6 +284,9 @@ jobs:
           - image: cubepod-sandbox-base
             dockerfile: images/sandbox-base/Dockerfile
             context: .
+          - image: cubepod-sandbox
+            dockerfile: images/sandbox/Dockerfile
+            context: .
           - image: cubepod-desktop
             dockerfile: images/desktop/Dockerfile
             context: .
@@ -359,7 +362,7 @@ jobs:
           manifest="release-manifest-${RELEASE_TAG}.yaml"
           printf 'release: %s\nsource_commit: %s\nimages:\n' "$RELEASE_TAG" "$source_commit" > "$manifest"
 
-          for target in podd controller gateway egress volume-nfs sandbox-base desktop; do
+          for target in podd controller gateway egress volume-nfs sandbox sandbox-base desktop; do
             ref="ghcr.io/${IMAGE_OWNER}/cubepod-${target}:${RELEASE_TAG}"
             digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
             [[ "$digest" == sha256:* ]]

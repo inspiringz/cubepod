@@ -205,6 +205,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: cubepod-sandbox
+            dockerfile: images/sandbox/Dockerfile
           - name: cubepod-sandbox-base
             dockerfile: images/sandbox-base/Dockerfile
           - name: cubepod-desktop

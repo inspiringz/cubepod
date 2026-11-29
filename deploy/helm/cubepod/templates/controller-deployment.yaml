@@ -40,6 +40,12 @@ spec:
             - "--namespace={{ .Values.controller.workloadNamespace }}"
             - "--sync-interval={{ .Values.controller.syncInterval }}"
             - "--storage-class={{ .Values.storage.storageClassName }}"
+            {{- if .Values.storage.rootfsSize }}
+            - "--default-rootfs-size={{ .Values.storage.rootfsSize }}"
+            {{- end }}
+            {{- if .Values.storage.workspaceSize }}
+            - "--default-workspace-size={{ .Values.storage.workspaceSize }}"
+            {{- end }}
             - "--volume-mode={{ .Values.storage.volumeMode }}"
             - "--runtime-class={{ .Values.runtime.runtimeClassName }}"
             - "--podd-image={{ .Values.runtime.poddInjectorImage }}"
@@ -50,6 +56,12 @@ spec:
             - "--egress-image={{ include "cubepod.egressImage" . }}"
             {{- if .Values.egress.exchangeUrl }}
             - "--egress-exchange-url={{ .Values.egress.exchangeUrl }}"
+            {{- end }}
+            {{- if .Values.egress.auditRecorderSecret }}
+            - "--egress-audit-recorder-secret={{ .Values.egress.auditRecorderSecret }}"
+            {{- end }}
+            {{- if .Values.egress.recorder.serverHosts }}
+            - "--recorder-server-hosts={{ .Values.egress.recorder.serverHosts }}"
             {{- end }}
             {{- if $pullSecretsCSV }}
             - "--image-pull-secrets={{ $pullSecretsCSV }}"
@@ -139,7 +151,7 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
-          {{- if or $needsLocalContextPVC $needsBuildkitTLS .Values.egress.caSecretName }}
+          {{- if or $needsLocalContextPVC $needsBuildkitTLS (and .Values.egress.caSecretName .Values.egress.upstreamCAEnabled) }}
           volumeMounts:
             {{- if $needsLocalContextPVC }}
             - name: context-storage
@@ -152,7 +164,7 @@ spec:
             {{- end }}
             {{- include "cubepod.egressCAVolumeMount" . | nindent 12 }}
           {{- end }}
-      {{- if or $needsLocalContextPVC $needsBuildkitTLS .Values.egress.caSecretName }}
+      {{- if or $needsLocalContextPVC $needsBuildkitTLS (and .Values.egress.caSecretName .Values.egress.upstreamCAEnabled) }}
       volumes:
         {{- if $needsLocalContextPVC }}
         - name: context-storage
