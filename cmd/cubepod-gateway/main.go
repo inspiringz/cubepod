@@ -79,6 +79,8 @@ func main() {
 		poddHostPath              = flag.String("podd-host-path", envOrDefault("CUBEPOD_PODD_HOST_PATH", controller.DefaultPoddHostPath), "Host directory mounted read-only at /opt/cubepod/bin when --podd-injection-mode=hostPath")
 		sandboxImage              = flag.String("sandbox-image", "ubuntu:24.04", "Default sandbox image")
 		egressImage               = flag.String("egress-image", defaultEgressImage(), "Default cubepod-egress sidecar image when template egress.image is empty")
+		egressExchangeURL         = flag.String("egress-exchange-url", os.Getenv("CUBEPOD_EGRESS_EXCHANGE_URL"), "Default egress secret exchange URL when template egress.exchangeUrl is empty")
+		defaultEgressEnabled      = flag.Bool("default-egress-enabled", true, "Enable zero-trust egress sidecar by default on seeded and fallback templates")
 		livePodRouting            = flag.Bool("live-pod-routing", true, "Route commands and files to live in-cluster Pod IP")
 		e2bTemplateAPI            = flag.Bool("e2b-template-api", true, "Enable E2B template API feature gate")
 		featureGate               = flag.String("feature-gate", "", "Comma-separated feature gates (e.g. E2BTemplateAPI=true)")
@@ -145,6 +147,8 @@ func main() {
 		"poddHostPath", *poddHostPath,
 		"sandboxImage", *sandboxImage,
 		"egressImage", *egressImage,
+		"defaultEgressEnabled", *defaultEgressEnabled,
+		"egressExchangeURL", *egressExchangeURL,
 		"livePodRouting", *livePodRouting,
 		"e2bTemplateAPI", e2bAPIEnabled,
 		"firecrackerVolumeNFS", firecrackerVolumeNFS,
@@ -187,6 +191,10 @@ func main() {
 		controller.WithPoddHostPath(*poddHostPath),
 		controller.WithDefaultSandboxImage(*sandboxImage),
 		controller.WithDefaultEgressImage(*egressImage),
+		controller.WithDefaultEgressExchangeURL(*egressExchangeURL),
+		// The gateway runs a Reconciler too and may win the seed race against
+		// the controller; both must seed identical templates.
+		controller.WithDefaultEgressEnabled(*defaultEgressEnabled),
 		controller.WithE2BTemplateAPI(e2bAPIEnabled),
 		controller.WithTemplateBuildEnabled(*templateBuild),
 		controller.WithTemplateProbeTimeout(*templateProbeTimeout),

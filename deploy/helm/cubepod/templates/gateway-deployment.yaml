@@ -62,6 +62,10 @@ spec:
             - "--podd-host-path={{ .Values.runtime.poddHostPath | default "/var/lib/cubepod/bin/active" }}"
             - "--sandbox-image={{ .Values.runtime.defaultSandboxImage }}"
             - "--egress-image={{ include "cubepod.egressImage" . }}"
+            - "--default-egress-enabled={{ .Values.egress.enabled }}"
+            {{- if .Values.egress.exchangeUrl }}
+            - "--egress-exchange-url={{ .Values.egress.exchangeUrl }}"
+            {{- end }}
             - "--live-pod-routing={{ .Values.gateway.livePodRouting }}"
             {{- if $pullSecretsCSV }}
             - "--image-pull-secrets={{ $pullSecretsCSV }}"

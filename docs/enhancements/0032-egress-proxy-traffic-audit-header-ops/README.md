@@ -582,6 +582,10 @@ Alert on `queue_drops > 0` for 5m and on `emit_errors` rate above zero for 10m.
   resolve DNS); the published chart's split-form image defaults pointed at the
   upstream owner; `04-install-cubepod.sh` now installs the OCI chart in registry
   mode and no longer pre-creates the workload Namespace (Helm refuses to adopt it).
+  The gateway runs a Reconciler too and raced the controller to seed the
+  PodTemplates without `--default-egress-enabled`, so which process started
+  first decided whether templates had the sidecar; the gateway now takes the
+  same egress defaults as the controller.
 
 ---
 
