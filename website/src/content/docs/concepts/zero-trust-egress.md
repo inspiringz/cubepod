@@ -101,6 +101,40 @@ When a sandbox request carries its own `networkPolicy`, it is merged on top of t
 
 The merged policy is stored on the `PodBox` and returned in the `POST /sandboxes` response. Sandboxes created from a template with a `networkPolicy` do not claim warm-pool standbys. See [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/).
 
+## 8. Runtime Policy Updates *(Added in vNEXT)*
+
+A sandbox's `networkPolicy` is not frozen at create time. The gateway exposes
+`GET` / `POST /sandboxes/{id}/network-policy` and `GET` / `POST /templates/{id}/network-policy`.
+`POST` takes a **JSON Merge Patch** (RFC 7386): nested objects merge, `null`
+removes a member, arrays replace wholesale, and `false` / `0` are explicit
+values. The merged result is validated with the same rules as create; an
+invalid patch is rejected with `400` and the current policy is untouched.
+
+```bash
+curl -X POST "$CUBEPOD_URL/sandboxes/$SANDBOX_ID/network-policy" \
+  -H "X-API-Key: $CUBEPOD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"upstreamProxy":"http://proxy.corp.svc:3128","trafficAudit":{"maxBodyBytes":65536}}'
+# {"networkPolicy":{...},"requiresRestart":[],"propagation":"async"}
+```
+
+Propagation for a running sandbox is **asynchronous and non-disruptive**: the
+gateway writes the merged policy to `PodBox.spec.networkPolicy`, the controller
+updates the `<sandboxID>-egress-mtls` Secret, kubelet syncs the volume, and the
+sidecar picks up the new `policy.json` within ~15 seconds of the sync. The Pod
+is not recreated and in-flight connections are not interrupted.
+
+| Field | Hot-reload |
+|---|---|
+| `defaultAction`, `allowHosts`, `denyHosts`, `egress`, `upstreamProxy`, `proxyBypassHosts` | ✅ next connection |
+| `headerOps`, `sniHostMismatch` | ✅ next request |
+| `trafficAudit.enabled`, `recorderUrl`, `recordBodies`, `maxBodyBytes`, `redactHeaders`, `nonHttpPolicy` | ✅ next record |
+| `trafficAudit.interceptPorts` | ❌ listed in `requiresRestart`; applies after the sandbox restarts (nftables rules are installed at start) |
+| `exchangeUrl`, egress / MITM CA, per-pod certificates | ❌ pod identity; not settable through this API |
+
+Template updates only affect sandboxes created afterwards; running sandboxes keep
+their policy until updated individually. Paused sandboxes accept updates (the
+Secret is written when they resume); terminated ones return `409`.
+
 ## Next Steps
 
 - Review `networkPolicy` and `secretBindings` schemas in **[CRD Reference](/reference/crds/)**.

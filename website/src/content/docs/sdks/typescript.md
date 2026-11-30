@@ -245,6 +245,57 @@ await client.updateWebhook(hook.id, { enabled: true, rotateSecret: true });
 await client.deleteWebhook(hook.id);
 ```
 
+## Runtime Network Policy Updates *(Added in vNEXT)*
+
+Both `CubePodClient` and the `Sandbox` handle expose the policy endpoints from
+[CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/). The patch follows
+JSON Merge Patch (RFC 7386): nested objects merge, `null` removes a member,
+arrays replace wholesale. The sidecar hot-reloads the result without restarting
+the sandbox.
+
+```ts
+const current = await sandbox.getNetworkPolicy();
+// { networkPolicy: {...}, requiresRestart: [], propagation: 'async' }
+
+const res = await sandbox.updateNetworkPolicy({
+  upstreamProxy: 'http://proxy.corp.svc:3128',
+  trafficAudit: { maxBodyBytes: 65536 },
+});
+// Fields the sidecar cannot hot-reload (e.g. interceptPorts) are listed here and
+// take effect after the sandbox restarts.
+console.log(res.requiresRestart);
+
+// Replace the User-Agent for every host except the internal gateway.
+await sandbox.updateNetworkPolicy({
+  headerOps: [
+    {
+      name: 'ua',
+      action: 'replace',
+      header: 'User-Agent',
+      matchRegex: '^.*$',
+      value: 'CubePod/1.0',
+      bypassHosts: ['cubepod-gateway.cubepod.svc'],
+    },
+  ],
+});
+
+// Template-level defaults: apply to sandboxes created afterwards only.
+await client.updateTemplateNetworkPolicy('ubuntu-24-04', {
+  trafficAudit: { enabled: true, recorderUrl: 'https://recorder.corp/v1/records' },
+});
+```
+
+| Method | Endpoint |
+|---|---|
+| `sandbox.getNetworkPolicy()` / `client.getNetworkPolicy(id)` | `GET /sandboxes/{id}/network-policy` |
+| `sandbox.updateNetworkPolicy(patch)` / `client.updateNetworkPolicy(id, patch)` | `POST /sandboxes/{id}/network-policy` |
+| `client.getTemplateNetworkPolicy(id)` | `GET /templates/{id}/network-policy` |
+| `client.updateTemplateNetworkPolicy(id, patch)` | `POST /templates/{id}/network-policy` |
+
+Each returns `NetworkPolicyResponse` (`{ networkPolicy, requiresRestart, propagation }`).
+The **merged** policy is validated before it is stored; an invalid patch throws a
+`CubePodAPIError` with `statusCode` `400` and leaves the current policy unchanged.
+
 ## Template Catalog, Builds & WarmPools
 
 `CubePodClient` covers the full E2B-compatible v1/v2/v3 template lifecycle as well as WarmPools:

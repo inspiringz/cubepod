@@ -325,6 +325,61 @@ await client.update_webhook(hook.id, enabled=True, rotate_secret=True)
 await client.delete_webhook(hook.id)
 ```
 
+## 运行时网络策略更新 *（vNEXT 新增）*
+
+同步与异步客户端都提供 [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/) 中的策略接口。运行中 sandbox 的策略通过 **JSON Merge Patch**（RFC 7386）原地合并：嵌套对象递归合并，`None` 删除字段，列表整体替换。边车会热加载新策略，sandbox 不会重启。
+
+```python
+from cubepod import AsyncCubePod
+
+async with AsyncCubePod() as client:
+    current = await client.get_network_policy(box.sandbox_id)
+    print(current["networkPolicy"], current["requiresRestart"])
+
+    # 切换到企业代理，并提高审计 body 上限。
+    res = await client.update_network_policy(
+        box.sandbox_id,
+        {
+            "upstreamProxy": "http://proxy.corp.svc:3128",
+            "trafficAudit": {"maxBodyBytes": 65536},
+        },
+    )
+    # 边车无法热加载的字段会列在这里（例如 interceptPorts），重启 sandbox 后生效。
+    print(res["requiresRestart"], res["propagation"])  # [] 'async'
+
+    # 除内部网关外，替换所有请求的 User-Agent。
+    await client.update_network_policy(
+        box.sandbox_id,
+        {
+            "headerOps": [
+                {
+                    "name": "ua",
+                    "action": "replace",
+                    "header": "User-Agent",
+                    "matchRegex": "^.*$",
+                    "value": "CubePod/1.0",
+                    "bypassHosts": ["cubepod-gateway.cubepod.svc"],
+                }
+            ]
+        },
+    )
+
+    # 模板级默认值：只影响之后创建的 sandbox。
+    await client.update_template_network_policy(
+        "ubuntu-24-04", {"trafficAudit": {"enabled": True, "recorderUrl": "https://recorder.corp/v1/records"}}
+    )
+```
+
+| 方法 | 端点 |
+|---|---|
+| `get_network_policy(sandbox_id)` | `GET /sandboxes/{id}/network-policy` |
+| `update_network_policy(sandbox_id, patch)` | `POST /sandboxes/{id}/network-policy` |
+| `get_template_network_policy(template_id)` | `GET /templates/{id}/network-policy` |
+| `update_template_network_policy(template_id, patch)` | `POST /templates/{id}/network-policy` |
+
+返回值均为 `{"networkPolicy": ..., "requiresRestart": [...], "propagation": "async" | "template"}`。
+合并**之后**的策略会先经过校验再存储；无效的 patch 返回 `400`，当前策略保持不变。
+
 ## WarmPool 预热池与模板管理
 
 ```python

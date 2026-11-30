@@ -101,6 +101,31 @@ flowchart LR
 
 合并后的策略会写入 `PodBox` 并在 `POST /sandboxes` 响应中返回。从带 `networkPolicy` 的模板创建的 sandbox 不会认领 warm-pool 备用实例。参见 [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/)。
 
+## 8. 运行时策略更新 *（vNEXT 新增）*
+
+sandbox 的 `networkPolicy` 并非创建后固定不变。网关提供
+`GET` / `POST /sandboxes/{id}/network-policy` 与 `GET` / `POST /templates/{id}/network-policy`。
+`POST` 接收 **JSON Merge Patch**（RFC 7386）：嵌套对象递归合并，`null` 删除字段，数组整体替换，`false` / `0` 是显式值而非"未设置"。合并结果按与创建相同的规则校验；无效 patch 返回 `400`，当前策略保持不变。
+
+```bash
+curl -X POST "$CUBEPOD_URL/sandboxes/$SANDBOX_ID/network-policy" \
+  -H "X-API-Key: $CUBEPOD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"upstreamProxy":"http://proxy.corp.svc:3128","trafficAudit":{"maxBodyBytes":65536}}'
+# {"networkPolicy":{...},"requiresRestart":[],"propagation":"async"}
+```
+
+运行中 sandbox 的传播是**异步且无中断的**：网关把合并后的策略写入 `PodBox.spec.networkPolicy`，controller 更新 `<sandboxID>-egress-mtls` Secret，kubelet 同步卷，边车在同步完成后约 15 秒内加载新的 `policy.json`。Pod 不会重建，进行中的连接不会中断。
+
+| 字段 | 热加载 |
+|---|---|
+| `defaultAction`、`allowHosts`、`denyHosts`、`egress`、`upstreamProxy`、`proxyBypassHosts` | ✅ 下一个连接 |
+| `headerOps`、`sniHostMismatch` | ✅ 下一个请求 |
+| `trafficAudit.enabled`、`recorderUrl`、`recordBodies`、`maxBodyBytes`、`redactHeaders`、`nonHttpPolicy` | ✅ 下一条记录 |
+| `trafficAudit.interceptPorts` | ❌ 列入 `requiresRestart`；重启 sandbox 后生效（nftables 规则在启动时写入） |
+| `exchangeUrl`、egress / MITM CA、每 Pod 证书 | ❌ Pod 身份，不可通过此 API 修改 |
+
+模板更新只影响之后创建的 sandbox；运行中的 sandbox 保持各自策略，直到单独更新。暂停中的 sandbox 也接受更新（恢复时写入 Secret）；已终止的返回 `409`。
+
 ## 下一步
 
 - 在 **[CRD 参考](/zh/reference/crds/)** 中查看 `networkPolicy` 与 `secretBindings` 完整字段。

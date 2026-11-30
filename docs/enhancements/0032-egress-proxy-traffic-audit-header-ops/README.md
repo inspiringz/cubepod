@@ -302,6 +302,69 @@ A template with a `networkPolicy` disables warm-pool claim for sandboxes created
 
 The `EgressProxyAudit` feature gate also inspects the template policy, so a template that carries `trafficAudit` or `headerOps` is rejected while the gate is off — a template cannot smuggle the feature past a disabled gate.
 
+### Runtime Policy Updates
+
+A sandbox's policy lives in two places: `PodBox.spec.networkPolicy` (the source
+of truth, written at create time) and `policy.json` inside the
+`<sandboxID>-egress-mtls` Secret, which kubelet projects into the egress
+sidecar at `/etc/cubepod/certs/policy.json`. Before this change the Secret was
+only written when the Pod was created, so changing `upstreamProxy`, `headerOps`
+or `trafficAudit` meant recreating the sandbox.
+
+The gateway exposes two resources, both returning
+`{networkPolicy, requiresRestart: [], propagation}`:
+
+| Route | Effect |
+|---|---|
+| `GET /sandboxes/{id}/network-policy` | The policy currently in effect (per-sandbox spec, else template). |
+| `POST /sandboxes/{id}/network-policy` | Body is a **JSON Merge Patch** (RFC 7386) applied to the current policy; the result is written to `PodBox.spec.networkPolicy` and reconciled. `propagation: "async"`. |
+| `GET /templates/{id}/network-policy` | The template-level default. |
+| `POST /templates/{id}/network-policy` | Merge-patch the template default. Affects sandboxes created afterwards only. `propagation: "template"`. |
+
+The body may be `{"networkPolicy": {...}}` or a bare policy object. Merge rules:
+objects merge recursively, `null` deletes a member, arrays replace wholesale,
+and `false` / `0` are explicit values (not "unset"). The **merged result** is
+validated with the same rules as create (`headerOps` compile, `recorderUrl`
+https, `maxBodyBytes ≤ 8 MiB`, enum fields, ports `1..65535`, `upstreamProxy`
+http(s)); a rejected patch leaves the stored policy untouched. Errors use the
+E2B JSON shape (`{"code", "message"}`).
+
+Propagation for a **running** sandbox: gateway → `Reconciler.UpdateNetworkPolicy`
+→ `Reconcile` persists the `PodBox` → the `reusingPod` branch compares the
+serialized policy with the last written hash → the egress-mtls Secret is updated
+(kubelet syncs the volume, typically well under a minute) → the sidecar's
+`WatchPolicyFile` (15s poll on a sha256 of the content, so the kubelet
+`..data` symlink switch is detected) calls `SetPolicy` and
+`AuditEmitter.UpdateConfig`. **The Pod is not recreated and in-flight
+connections are not interrupted.** The policy `upstreamProxy` takes precedence
+over the `CUBEPOD_UPSTREAM_PROXY` env default; the env is only used when the
+policy leaves it empty.
+
+| Field | Hot-reload | Notes |
+|---|---|---|
+| `defaultAction`, `allowHosts`, `denyHosts`, `egress` | yes | Applied to the next connection. |
+| `upstreamProxy`, `proxyBypassHosts` | yes | New connections dial via the new proxy. |
+| `headerOps`, `sniHostMismatch` | yes | Next request. |
+| `trafficAudit.enabled`, `recorderUrl`, `recordBodies`, `maxBodyBytes`, `redactHeaders`, `nonHttpPolicy` | yes | `recorderUrl` change rebuilds the emitter's HTTP client; the sidecar must already hold recorder client certs (issued when audit is enabled at start). |
+| `trafficAudit.interceptPorts` | **no** | `nftables` rules are installed once at container start. Reported in `requiresRestart`; takes effect after the sandbox restarts. |
+| `exchangeUrl`, egress / MITM CA, per-pod certificates | **no** | Pod identity; changing them requires a new Pod. Not settable through this API. |
+
+Paused sandboxes accept updates too: the Secret is written on the next
+`Reconcile` that brings the Pod back. Terminated sandboxes return `409`.
+
+Design notes:
+
+- The gateway does **not** re-run `MergeTemplateNetworkPolicy` on update. That
+  merge is a create-time inheritance (template baseline + request overlay);
+  an update replaces the sandbox's effective policy field-by-field, which is
+  what an operator patching a running sandbox expects.
+- The 2s reconcile loop only rewrites the Secret when the serialized policy
+  hash changes (`Reconciler.egressPolicyHashes`), so steady state adds no
+  Secret API traffic.
+- `WatchPolicyFile` treats a transient read error as "keep the current policy"
+  and logs it; a parse error is reported through `OnError` but the sidecar
+  keeps serving with the previous policy.
+
 ### Architecture & Data Flow
 
 ```mermaid
@@ -490,6 +553,9 @@ and the DNS listener, and are transparent on runc:
 - `test/e2e`: gRPC unary and streaming calls succeed through the sidecar with `sniHostMismatch=reject`; only handshake records are emitted.
 - `test/e2e`: with `sniHostMismatch` unset a request whose `Host` differs from SNI is forwarded (default `allow`); with `reject` it returns `421`; with `audit` it is forwarded and flagged; in every case the mismatch counter increments for the matching decision.
 - `test/e2b-compat`: existing `network.rules` header transform behavior unchanged.
+- `pkg/gateway`: JSON Merge Patch (nested merge, `null` delete, array replace, `false` kept, non-object rejected); `GET`/`POST .../network-policy` round-trip, validation of the merged result, rejected patch leaves the policy unchanged, `requiresRestart` for `interceptPorts`, template route not shadowed by the `/templates/{a}/{b}` catch-all.
+- `pkg/controller`: a running Pod's policy change rewrites `policy.json` without recreating the Pod; an unchanged policy does not touch the Secret; `UpdateNetworkPolicy` does not deadlock on the box lock; `SetTemplateNetworkPolicy` persists on the template without touching running sandboxes.
+- `pkg/egress`: `WatchPolicyFile` detects kubelet symlink switches, tolerates transient errors; `SetPolicy` syncs the audit emitter; `UpdateConfig` is race-free under `-race`.
 
 ### Graduation Criteria
 
@@ -586,6 +652,14 @@ Alert on `queue_drops > 0` for 5m and on `emit_errors` rate above zero for 10m.
   PodTemplates without `--default-egress-enabled`, so which process started
   first decided whether templates had the sidecar; the gateway now takes the
   same egress defaults as the controller.
+- 2026-11-30: Runtime policy updates. `cubepod-egress` hot-reloads
+  `policy.json` (`--policy-watch`, default on) and `AuditEmitter.UpdateConfig`
+  swaps the recorder client under a lock; the controller re-syncs the egress
+  Secret when a running sandbox's policy hash changes; the gateway adds
+  `GET|POST /sandboxes/{id}/network-policy` and `/templates/{id}/network-policy`
+  with JSON Merge Patch semantics and a `requiresRestart` hint. Python and
+  TypeScript SDKs expose `get/update_network_policy` and
+  `get/updateNetworkPolicy`.
 
 ---
 

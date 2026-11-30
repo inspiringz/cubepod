@@ -325,6 +325,67 @@ await client.update_webhook(hook.id, enabled=True, rotate_secret=True)
 await client.delete_webhook(hook.id)
 ```
 
+## Runtime Network Policy Updates *(Added in vNEXT)*
+
+Both clients expose the policy endpoints added in
+[CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/). A running
+sandbox's policy is **merge-patched in place** (RFC 7386): nested objects merge,
+`None` removes a member, lists replace wholesale. The sidecar hot-reloads the
+new policy without restarting the sandbox.
+
+```python
+from cubepod import AsyncCubePod
+
+async with AsyncCubePod() as client:
+    current = await client.get_network_policy(box.sandbox_id)
+    print(current["networkPolicy"], current["requiresRestart"])
+
+    # Point the sandbox at a corporate proxy and raise the audit body cap.
+    res = await client.update_network_policy(
+        box.sandbox_id,
+        {
+            "upstreamProxy": "http://proxy.corp.svc:3128",
+            "trafficAudit": {"maxBodyBytes": 65536},
+        },
+    )
+    # Fields the sidecar cannot hot-reload are listed here (e.g. interceptPorts);
+    # they take effect after the sandbox restarts.
+    print(res["requiresRestart"], res["propagation"])  # [] 'async'
+
+    # Replace the User-Agent for every host except the internal gateway.
+    await client.update_network_policy(
+        box.sandbox_id,
+        {
+            "headerOps": [
+                {
+                    "name": "ua",
+                    "action": "replace",
+                    "header": "User-Agent",
+                    "matchRegex": "^.*$",
+                    "value": "CubePod/1.0",
+                    "bypassHosts": ["cubepod-gateway.cubepod.svc"],
+                }
+            ]
+        },
+    )
+
+    # Template-level defaults: apply to sandboxes created afterwards only.
+    await client.update_template_network_policy(
+        "ubuntu-24-04", {"trafficAudit": {"enabled": True, "recorderUrl": "https://recorder.corp/v1/records"}}
+    )
+```
+
+| Method | Endpoint |
+|---|---|
+| `get_network_policy(sandbox_id)` | `GET /sandboxes/{id}/network-policy` |
+| `update_network_policy(sandbox_id, patch)` | `POST /sandboxes/{id}/network-policy` |
+| `get_template_network_policy(template_id)` | `GET /templates/{id}/network-policy` |
+| `update_template_network_policy(template_id, patch)` | `POST /templates/{id}/network-policy` |
+
+Each returns `{"networkPolicy": ..., "requiresRestart": [...], "propagation": "async" | "template"}`.
+The **merged** policy is validated before it is stored; an invalid patch returns
+`400` and leaves the current policy unchanged.
+
 ## WarmPools & Templates
 
 ```python

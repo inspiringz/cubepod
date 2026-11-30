@@ -245,6 +245,51 @@ await client.updateWebhook(hook.id, { enabled: true, rotateSecret: true });
 await client.deleteWebhook(hook.id);
 ```
 
+## 运行时网络策略更新 *（vNEXT 新增）*
+
+`CubePodClient` 与 `Sandbox` 句柄都提供 [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/) 中的策略接口。patch 遵循 JSON Merge Patch（RFC 7386）：嵌套对象递归合并，`null` 删除字段，数组整体替换。边车会热加载新策略，sandbox 不会重启。
+
+```ts
+const current = await sandbox.getNetworkPolicy();
+// { networkPolicy: {...}, requiresRestart: [], propagation: 'async' }
+
+const res = await sandbox.updateNetworkPolicy({
+  upstreamProxy: 'http://proxy.corp.svc:3128',
+  trafficAudit: { maxBodyBytes: 65536 },
+});
+// 边车无法热加载的字段（例如 interceptPorts）会列在这里，重启 sandbox 后生效。
+console.log(res.requiresRestart);
+
+// 除内部网关外，替换所有请求的 User-Agent。
+await sandbox.updateNetworkPolicy({
+  headerOps: [
+    {
+      name: 'ua',
+      action: 'replace',
+      header: 'User-Agent',
+      matchRegex: '^.*$',
+      value: 'CubePod/1.0',
+      bypassHosts: ['cubepod-gateway.cubepod.svc'],
+    },
+  ],
+});
+
+// 模板级默认值：只影响之后创建的 sandbox。
+await client.updateTemplateNetworkPolicy('ubuntu-24-04', {
+  trafficAudit: { enabled: true, recorderUrl: 'https://recorder.corp/v1/records' },
+});
+```
+
+| 方法 | 端点 |
+|---|---|
+| `sandbox.getNetworkPolicy()` / `client.getNetworkPolicy(id)` | `GET /sandboxes/{id}/network-policy` |
+| `sandbox.updateNetworkPolicy(patch)` / `client.updateNetworkPolicy(id, patch)` | `POST /sandboxes/{id}/network-policy` |
+| `client.getTemplateNetworkPolicy(id)` | `GET /templates/{id}/network-policy` |
+| `client.updateTemplateNetworkPolicy(id, patch)` | `POST /templates/{id}/network-policy` |
+
+返回值均为 `NetworkPolicyResponse`（`{ networkPolicy, requiresRestart, propagation }`）。
+合并**之后**的策略会先经过校验再存储；无效的 patch 抛出 `statusCode` 为 `400` 的 `CubePodAPIError`，当前策略保持不变。
+
 ## 模板目录、构建与 WarmPool
 
 `CubePodClient` 完整覆盖 E2B v1/v2/v3 模板生命周期及 WarmPool API：
