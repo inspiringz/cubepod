@@ -152,16 +152,19 @@ func applyNetworkPolicyPatch(current *v1alpha1.NetworkPolicySpec, patch json.Raw
 	return mergedPtr, policyFieldsRequiringRestart(current, mergedPtr), nil
 }
 
-func writeNetworkPolicyResponse(w http.ResponseWriter, status int, policy *v1alpha1.NetworkPolicySpec, requiresRestart []string) {
+func writeNetworkPolicyResponse(w http.ResponseWriter, status int, policy *v1alpha1.NetworkPolicySpec, requiresRestart []string, propagation string) {
 	if requiresRestart == nil {
 		requiresRestart = []string{}
+	}
+	if propagation == "" {
+		propagation = "async"
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(networkPolicyUpdateResponse{
 		NetworkPolicy:   policy,
 		RequiresRestart: requiresRestart,
-		Propagation:     "async",
+		Propagation:     propagation,
 	})
 }
 
@@ -195,7 +198,7 @@ func (s *Server) handleGetSandboxNetworkPolicy(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusNotFound, "sandbox not found")
 		return
 	}
-	writeNetworkPolicyResponse(w, http.StatusOK, s.effectiveSandboxPolicy(rec), nil)
+	writeNetworkPolicyResponse(w, http.StatusOK, s.effectiveSandboxPolicy(rec), nil, "async")
 }
 
 // handleUpdateSandboxNetworkPolicy: POST /sandboxes/{id}/network-policy
@@ -250,7 +253,7 @@ func (s *Server) handleUpdateSandboxNetworkPolicy(w http.ResponseWriter, r *http
 	}
 	s.mu.Unlock()
 
-	writeNetworkPolicyResponse(w, http.StatusOK, merged, requiresRestart)
+	writeNetworkPolicyResponse(w, http.StatusOK, merged, requiresRestart, "async")
 }
 
 // handleGetTemplateNetworkPolicy: GET /templates/{id}/network-policy
@@ -266,7 +269,7 @@ func (s *Server) handleGetTemplateNetworkPolicy(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusNotFound, "template not found")
 		return
 	}
-	writeNetworkPolicyResponse(w, http.StatusOK, tpl.Spec.NetworkPolicy, nil)
+	writeNetworkPolicyResponse(w, http.StatusOK, tpl.Spec.NetworkPolicy, nil, "template")
 }
 
 // handleUpdateTemplateNetworkPolicy: POST /templates/{id}/network-policy

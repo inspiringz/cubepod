@@ -225,6 +225,9 @@ func TestNetworkPolicyAPI_TemplatePolicy(t *testing.T) {
 	if pol.DefaultAction != v1alpha1.NetworkDefaultAllow {
 		t.Fatalf("seeded template policy = %s", got.NetworkPolicy)
 	}
+	if got.Propagation != "template" {
+		t.Fatalf("template GET propagation = %q, want template", got.Propagation)
+	}
 
 	code, b = doJSON(t, "POST", srv.URL+"/templates/ubuntu-24-04/network-policy", `{"defaultAction":"Deny","egress":[{"action":"allow","target":"api.github.com"}]}`)
 	if code != http.StatusOK {
