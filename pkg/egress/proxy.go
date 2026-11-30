@@ -301,6 +301,25 @@ func (p *EgressProxy) SetPolicy(policy v1alpha1.NetworkPolicySpec) {
 		p.headerOpsCompiled = nil
 		p.policy.HeaderOps = nil
 	}
+	// Keep the audit emitter aligned with the new policy's trafficAudit block.
+	// Enabled additionally requires that the sidecar was started with recorder
+	// mTLS material (p.audit != nil); without it no records can be delivered.
+	if p.audit != nil && policy.TrafficAudit != nil {
+		recorderURL := strings.TrimSpace(policy.TrafficAudit.RecorderURL)
+		p.audit.UpdateConfig(AuditConfig{
+			Enabled:       policy.TrafficAudit.Enabled && recorderURL != "",
+			RecorderURL:   recorderURL,
+			RecordBodies:  policy.TrafficAudit.AuditRecordBodies(),
+			MaxBodyBytes:  policy.TrafficAudit.MaxBodyBytes,
+			RedactHeaders: policy.TrafficAudit.RedactHeaders,
+		})
+	} else if p.audit != nil && policy.TrafficAudit == nil {
+		// trafficAudit removed: disable, keep the remaining settings so a
+		// later reload that re-enables audit does not start from defaults.
+		cur := p.audit.Config()
+		cur.Enabled = false
+		p.audit.UpdateConfig(cur)
+	}
 }
 
 // GetPolicy returns the current network policy.
@@ -315,18 +334,24 @@ func (p *EgressProxy) MetricsRegistry() *Metrics {
 	return p.metrics
 }
 
-// ConfigureAudit attaches an audit emitter after construction and starts it.
-// It must be called before any listener begins serving; the field is read
-// lock-free on the hot path. A nil emitter leaves audit disabled.
+// ConfigureAudit attaches (or replaces) the audit emitter and starts it.
+// May be called at any time, including from a policy hot reload; the hot
+// path reads the emitter through Audit() under p.mu, so a replaced emitter
+// applies to requests that start after the call. A nil emitter leaves the
+// current one in place.
 func (p *EgressProxy) ConfigureAudit(e *AuditEmitter) {
 	if e == nil {
 		return
 	}
-	p.audit = e
 	e.Start()
+	p.mu.Lock()
+	p.audit = e
+	p.mu.Unlock()
 }
 
-// Audit returns the configured emitter, or nil.
+// Audit returns the configured emitter, or nil. Callers keep the returned
+// pointer for the duration of one request so capture and emission use the
+// same configuration.
 func (p *EgressProxy) Audit() *AuditEmitter {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -658,7 +683,7 @@ func (p *EgressProxy) forwardPlainHTTP(w http.ResponseWriter, r *http.Request, r
 	outReq.Host = rawHost
 
 	route, _ := p.routeFor(targetHost)
-	capture := newAuditCapture(p.audit, r, targetHost, parsePortOr(portOf(rawHost, "80"), 80), route)
+	capture := newAuditCapture(p.Audit(), r, targetHost, parsePortOr(portOf(rawHost, "80"), 80), route)
 	outReq.Body = capture.wrapRequestBody(outReq.Body)
 	start := time.Now()
 	resp, err := p.transport.RoundTrip(outReq)
@@ -699,7 +724,7 @@ func (p *EgressProxy) forwardPlainStreaming(w http.ResponseWriter, r *http.Reque
 	}
 	defer resp.Body.Close()
 	route, _ := p.routeFor(targetHost)
-	auditHandshakeOnly(p.audit, r, targetHost, parsePortOr(portOf(rawHost, "80"), 80), resp.StatusCode, resp.Header, route, kind)
+	auditHandshakeOnly(p.Audit(), r, targetHost, parsePortOr(portOf(rawHost, "80"), 80), resp.StatusCode, resp.Header, route, kind)
 
 	if hijacker, ok := w.(http.Hijacker); ok && resp.StatusCode == http.StatusSwitchingProtocols {
 		upstream, ok := resp.Body.(io.ReadWriteCloser)
@@ -1071,7 +1096,7 @@ func (p *EgressProxy) serveMITMHTTP1(tlsConn *tls.Conn, upstreamTransport *http.
 		}
 
 		route, _ := p.routeFor(sniHost)
-		capture := newAuditCapture(p.audit, req, sniHost, parsePortOr(port, 443), route)
+		capture := newAuditCapture(p.Audit(), req, sniHost, parsePortOr(port, 443), route)
 		outReq.Body = capture.wrapRequestBody(outReq.Body)
 
 		start := time.Now()
@@ -1114,7 +1139,7 @@ func (p *EgressProxy) relayStreamingHTTP1(br *bufio.Reader, clientConn net.Conn,
 		return
 	}
 	route, _ := p.routeFor(sniHost)
-	auditHandshakeOnly(p.audit, req, sniHost, portNum, resp.StatusCode, resp.Header, route, kind)
+	auditHandshakeOnly(p.Audit(), req, sniHost, portNum, resp.StatusCode, resp.Header, route, kind)
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		// SSE and gRPC: ordinary response with a streamed body. Relay it incrementally.
@@ -1239,7 +1264,7 @@ func (p *EgressProxy) serveMITMH2(tlsConn *tls.Conn, upstreamTransport *http.Tra
 		}
 
 		route, _ := p.routeFor(sniHost)
-		capture := newAuditCapture(p.audit, r, sniHost, parsePortOr(port, 443), route)
+		capture := newAuditCapture(p.Audit(), r, sniHost, parsePortOr(port, 443), route)
 		outReq.Body = capture.wrapRequestBody(outReq.Body)
 		start := time.Now()
 		resp, err := upstreamTransport.RoundTrip(outReq)
@@ -1304,7 +1329,7 @@ func (p *EgressProxy) serveMITMH2Streaming(w http.ResponseWriter, r *http.Reques
 	}
 	defer resp.Body.Close()
 	route, _ := p.routeFor(sniHost)
-	auditHandshakeOnly(p.audit, r, sniHost, parsePortOr(port, 443), resp.StatusCode, resp.Header, route, kind)
+	auditHandshakeOnly(p.Audit(), r, sniHost, parsePortOr(port, 443), resp.StatusCode, resp.Header, route, kind)
 
 	stripHopByHopHeaders(resp.Header)
 	dst := w.Header()
@@ -1420,9 +1445,14 @@ func (p *EgressProxy) routeFor(host string) (proxyRoute, string) {
 			return routeBypass, ""
 		}
 	}
-	proxyStr := p.upstreamProxy
+	// The policy's upstreamProxy wins; the --upstream-proxy flag / env is only
+	// the default when the policy leaves it empty (so a policy hot reload can
+	// change the proxy even though the env is immutable).
+	proxyStr := strings.TrimSpace(policy.UpstreamProxy)
 	if proxyStr == "" {
-		proxyStr = strings.TrimSpace(policy.UpstreamProxy)
+		p.mu.RLock()
+		proxyStr = p.upstreamProxy
+		p.mu.RUnlock()
 	}
 	if proxyStr != "" {
 		return routeProxy, proxyStr

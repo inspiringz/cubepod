@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -107,11 +108,16 @@ type AuditConfig struct {
 }
 
 // AuditEmitter owns the asynchronous record queue and the recorder client.
+//
+// cfg and client are guarded by mu so the configuration can be replaced at
+// runtime (policy hot reload); the request path reads them through the
+// accessor methods below.
 type AuditEmitter struct {
 	mu        sync.RWMutex
 	cfg       AuditConfig
-	sandboxID string
 	client    *http.Client
+	tlsConfig *tls.Config
+	sandboxID string
 	queue     chan *AuditRecord
 	metrics   *Metrics
 	stop      chan struct{}
@@ -123,27 +129,65 @@ type AuditEmitter struct {
 
 // NewAuditEmitter builds an emitter. A nil cfg or disabled audit returns a no-op emitter.
 func NewAuditEmitter(cfg AuditConfig, sandboxID string, client *http.Client, metrics *Metrics) *AuditEmitter {
-	e := &AuditEmitter{
+	cfg = normalizeAuditConfig(cfg)
+	var tlsCfg *tls.Config
+	if client != nil {
+		if tr, ok := client.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
+			tlsCfg = tr.TLSClientConfig.Clone()
+		}
+	}
+	return &AuditEmitter{
 		cfg:       cfg,
-		sandboxID: sandboxID,
 		client:    client,
+		tlsConfig: tlsCfg,
+		sandboxID: sandboxID,
 		queue:     make(chan *AuditRecord, auditQueueCapacity),
 		metrics:   metrics,
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
 	}
-	if e.cfg.MaxBodyBytes <= 0 {
-		e.cfg.MaxBodyBytes = v1alpha1.DefaultAuditMaxBodyBytes
+}
+
+// normalizeAuditConfig applies the same defaults and clamps the sidecar
+// applies at construction, so a reloaded config is treated identically.
+func normalizeAuditConfig(cfg AuditConfig) AuditConfig {
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = v1alpha1.DefaultAuditMaxBodyBytes
 	}
-	if e.cfg.MaxBodyBytes > v1alpha1.MaxAuditMaxBodyBytes {
-		e.cfg.MaxBodyBytes = v1alpha1.MaxAuditMaxBodyBytes
+	if cfg.MaxBodyBytes > v1alpha1.MaxAuditMaxBodyBytes {
+		cfg.MaxBodyBytes = v1alpha1.MaxAuditMaxBodyBytes
 	}
-	return e
+	return cfg
+}
+
+// UpdateConfig replaces the audit configuration at runtime. The queue and
+// sender goroutine are kept; when the recorder URL changes a new HTTP client
+// is built for it (same TLS settings). Returns true when anything changed.
+func (e *AuditEmitter) UpdateConfig(cfg AuditConfig) bool {
+	if e == nil {
+		return false
+	}
+	cfg = normalizeAuditConfig(cfg)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if reflect.DeepEqual(e.cfg, cfg) {
+		return false
+	}
+	if cfg.RecorderURL != e.cfg.RecorderURL && e.tlsConfig != nil {
+		e.client = &http.Client{Transport: &http.Transport{TLSClientConfig: e.tlsConfig.Clone()}}
+	}
+	e.cfg = cfg
+	return true
 }
 
 // Enabled reports whether audit is active for this sidecar.
 func (e *AuditEmitter) Enabled() bool {
-	return e != nil && e.cfg.Enabled && e.cfg.RecorderURL != ""
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cfg.Enabled && e.cfg.RecorderURL != ""
 }
 
 // Start launches the sender goroutine once.
@@ -210,7 +254,11 @@ func (e *AuditEmitter) run() {
 }
 
 func (e *AuditEmitter) emit(ctx context.Context, rec *AuditRecord) error {
-	if e.client == nil {
+	e.mu.RLock()
+	client := e.client
+	recorderURL := e.cfg.RecorderURL
+	e.mu.RUnlock()
+	if client == nil {
 		return errors.New("audit recorder client not configured")
 	}
 	body, err := json.Marshal(rec)
@@ -227,13 +275,13 @@ func (e *AuditEmitter) emit(ctx context.Context, rec *AuditRecord) error {
 			}
 		}
 		emitCtx, cancel := context.WithTimeout(ctx, auditEmitTimeout)
-		req, err := http.NewRequestWithContext(emitCtx, http.MethodPost, e.cfg.RecorderURL, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(emitCtx, http.MethodPost, recorderURL, bytes.NewReader(body))
 		if err != nil {
 			cancel()
 			return err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := e.client.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			cancel()
 			lastErr = err
@@ -266,26 +314,53 @@ func (e *AuditEmitter) Enqueue(rec *AuditRecord) {
 	}
 }
 
+// Config returns a copy of the current audit configuration.
+func (e *AuditEmitter) Config() AuditConfig {
+	if e == nil {
+		return normalizeAuditConfig(AuditConfig{})
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cfg
+}
+
 // MaxBodyBytes returns the per-record body cap.
 func (e *AuditEmitter) MaxBodyBytes() int64 {
-	if e == nil || e.cfg.MaxBodyBytes <= 0 {
+	if e == nil {
 		return v1alpha1.DefaultAuditMaxBodyBytes
 	}
-	return e.cfg.MaxBodyBytes
+	e.mu.RLock()
+	n := e.cfg.MaxBodyBytes
+	e.mu.RUnlock()
+	if n <= 0 {
+		return v1alpha1.DefaultAuditMaxBodyBytes
+	}
+	return n
 }
 
 // RecordBodies reports whether bodies are captured.
 func (e *AuditEmitter) RecordBodies() bool {
-	return e != nil && e.cfg.RecordBodies
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cfg.RecordBodies
 }
 
 // Redact applies the configured redaction to a header map.
 func (e *AuditEmitter) Redact(headers map[string]string) map[string]string {
-	if e == nil || len(e.cfg.RedactHeaders) == 0 {
+	if e == nil {
 		return headers
 	}
-	redact := make(map[string]struct{}, len(e.cfg.RedactHeaders))
-	for _, h := range e.cfg.RedactHeaders {
+	e.mu.RLock()
+	names := e.cfg.RedactHeaders
+	e.mu.RUnlock()
+	if len(names) == 0 {
+		return headers
+	}
+	redact := make(map[string]struct{}, len(names))
+	for _, h := range names {
 		redact[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
 	}
 	out := make(map[string]string, len(headers))

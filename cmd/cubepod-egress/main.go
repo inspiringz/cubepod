@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"errors"
 	"flag"
 	"log/slog"
 	"net/http"
@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,18 +39,6 @@ func envBool(flagVal bool, envKey string) bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
-func loadPolicyFile(path string) (v1alpha1.NetworkPolicySpec, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return v1alpha1.NetworkPolicySpec{}, err
-	}
-	var policy v1alpha1.NetworkPolicySpec
-	if err := json.Unmarshal(data, &policy); err != nil {
-		return v1alpha1.NetworkPolicySpec{}, err
-	}
-	return policy, nil
-}
-
 func main() {
 	var (
 		addr                = flag.String("addr", ":18080", "HTTP/CONNECT listen address for CubePod Egress sidecar")
@@ -67,7 +56,8 @@ func main() {
 		mitmCAKey           = flag.String("mitm-ca-key", "", "Path to MITM CA private key PEM")
 		upstreamCAFile      = flag.String("upstream-ca-file", "", "Optional path to additional upstream root CA PEM")
 		enableMITM          = flag.Bool("enable-mitm", false, "Enable selective HTTPS MITM for SecretBindings")
-		policyFile          = flag.String("policy-file", "", "Path to JSON NetworkPolicySpec file (reloaded on SIGHUP)")
+		policyFile          = flag.String("policy-file", "", "Path to JSON NetworkPolicySpec file (reloaded on SIGHUP and polled for changes)")
+		policyWatch         = flag.Bool("policy-watch", true, "Poll the policy file for changes and apply them without restart (Kubernetes Secret volume)")
 		upstreamProxy       = flag.String("upstream-proxy", "", "Optional upstream HTTP CONNECT proxy URL")
 		allowedHosts        = flag.String("allowed-hosts", "", "Comma-separated list of allowed host patterns")
 		deniedHosts         = flag.String("denied-hosts", "", "Comma-separated list of denied host patterns")
@@ -179,7 +169,7 @@ func main() {
 		DefaultAction: v1alpha1.NetworkDefaultDeny,
 	}
 	if *policyFile != "" {
-		loaded, err := loadPolicyFile(*policyFile)
+		loaded, err := egress.LoadPolicyFile(*policyFile)
 		if err != nil {
 			slog.Error("failed to load policy file", "path", *policyFile, "err", err)
 			os.Exit(1)
@@ -234,6 +224,39 @@ func main() {
 	})
 	proxy.ConfigureAudit(buildAuditEmitter(policy, *sandboxID, *recorderURL, *recorderCertDir, *recorderServerName, proxy.MetricsRegistry()))
 
+	// applyPolicy is the single entry point for a policy reload, shared by the
+	// file watcher and SIGHUP, so both log the same change summary and keep
+	// the watcher's baseline in sync.
+	var policyMu sync.Mutex
+	currentPolicy := policy
+	applyPolicy := func(reloaded v1alpha1.NetworkPolicySpec, source string) {
+		policyMu.Lock()
+		changed := egress.DescribePolicyChange(currentPolicy, reloaded)
+		currentPolicy = reloaded
+		policyMu.Unlock()
+		proxy.SetPolicy(reloaded)
+		if len(changed) > 0 {
+			slog.Info("reloaded egress policy", "source", source, "changed", changed)
+		}
+	}
+
+	if *policyFile != "" && *policyWatch {
+		go func() {
+			err := egress.WatchPolicyFile(context.Background(), egress.PolicyWatchConfig{
+				Path: *policyFile,
+				OnReload: func(reloaded v1alpha1.NetworkPolicySpec) {
+					applyPolicy(reloaded, "file")
+				},
+				OnError: func(err error) {
+					slog.Error("policy file changed but could not be loaded; keeping current policy", "path", *policyFile, "err", err)
+				},
+			})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("policy watcher stopped", "path", *policyFile, "err", err)
+			}
+		}()
+	}
+
 	httpSrv := &http.Server{
 		Addr:    *addr,
 		Handler: proxy,
@@ -255,13 +278,12 @@ func main() {
 				case <-ctx.Done():
 					return
 				case <-sighupCh:
-					reloaded, err := loadPolicyFile(*policyFile)
+					reloaded, err := egress.LoadPolicyFile(*policyFile)
 					if err != nil {
 						slog.Error("failed to reload policy file on SIGHUP", "path", *policyFile, "err", err)
 						continue
 					}
-					proxy.SetPolicy(reloaded)
-					slog.Info("reloaded egress policy from file", "path", *policyFile)
+					applyPolicy(reloaded, "sighup")
 				}
 			}
 		}()
@@ -347,26 +369,30 @@ func main() {
 	}
 }
 
-// buildAuditEmitter constructs the audit emitter from the policy's trafficAudit block.
-// Returns nil when audit is disabled or not configured.
+// buildAuditEmitter constructs the audit emitter. It is built whenever the
+// recorder mTLS material is available, even if the policy currently has
+// trafficAudit disabled, so a policy hot reload can turn audit on later.
+// Returns nil (audit unavailable) only when the material is missing.
 func buildAuditEmitter(policy v1alpha1.NetworkPolicySpec, sandboxID, recorderURL, certDir, serverName string, metrics *egress.Metrics) *egress.AuditEmitter {
-	if policy.TrafficAudit == nil || !policy.TrafficAudit.Enabled {
-		return nil
-	}
-	if recorderURL == "" {
+	auditWanted := policy.TrafficAudit != nil && policy.TrafficAudit.Enabled
+	if auditWanted && recorderURL == "" {
 		slog.Error("trafficAudit.enabled requires a recorder URL (--recorder-url or CUBEPOD_RECORDER_URL)")
 		os.Exit(1)
 	}
 	recorderTLS, err := egress.RecorderTLSConfig(certDir)
 	if err != nil {
-		slog.Error("failed to load recorder mTLS material", "dir", certDir, "err", err)
-		os.Exit(1)
+		if auditWanted {
+			slog.Error("failed to load recorder mTLS material", "dir", certDir, "err", err)
+			os.Exit(1)
+		}
+		slog.Warn("recorder mTLS material not available; traffic audit cannot be enabled by policy reload", "dir", certDir)
+		return nil
 	}
 	if serverName != "" {
 		recorderTLS.ServerName = serverName
 	}
 	return egress.NewAuditEmitter(egress.AuditConfig{
-		Enabled:       true,
+		Enabled:       auditWanted,
 		RecorderURL:   recorderURL,
 		RecordBodies:  policy.TrafficAudit.AuditRecordBodies(),
 		MaxBodyBytes:  policy.TrafficAudit.MaxBodyBytes,
