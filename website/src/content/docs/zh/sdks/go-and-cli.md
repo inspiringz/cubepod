@@ -186,15 +186,112 @@ built, err := c.BuildTemplate(ctx, client.BuildTemplateRequest{
 })
 ```
 
+### `Sandbox` 句柄、流式输出与 Code Interpreter *（vNEXT 新增）*
+
+`client.NewSandbox(c, id)` 返回一个有状态的句柄，无需在每次调用时传 ID。它提供 `Commands()`、`Files()`、`Code()` 命名空间，以及生命周期 / 端点 / 策略 / 指标 / 事件的快捷方法。
+
+```go
+sb := client.NewSandbox(c, sandboxID)
+
+// 文件：ReadText、Write（可指定 uid/gid/mode）、Stream（io.ReadCloser）
+txt, _ := sb.Files().ReadText(ctx, "/workspace/notes.md")
+rc, err := sb.Files().Stream(ctx, "/workspace/data.bin") // 调用方负责 Close
+uid := 1000
+_ = sb.Files().Write(ctx, "/workspace/out.txt", []byte("hi"), &client.WriteFileOptions{UID: &uid, Mode: "0644"})
+
+// 命令：后台启动，然后 tail 到退出
+bg, _ := sb.Commands().Start(ctx, client.RunCommandRequest{Command: "python3 -u train.py"})
+final, err := sb.Commands().Stream(ctx, bg.ID, func(chunk string) { fmt.Print(chunk) })
+fmt.Println("exit:", *final.ExitCode)
+```
+
+Code Interpreter（`POST /sandboxes/{id}/code/execute`）以 NDJSON 流式返回事件。`RunCode` 把流聚合成 `ExecutionResult`；`RunCodeStream` 直接把迭代器交给调用方做实时消费：
+
+```go
+res, err := sb.Code().Run(ctx, "print(1+1)", &client.RunCodeOptions{Language: "python"})
+fmt.Println(res.Stdout, res.Results, res.Error)
+
+stream, err := sb.Code().Stream(ctx, "import time\nfor i in range(3): print(i)", nil)
+defer stream.Close()
+for {
+    ev, err := stream.Next()
+    if errors.Is(err, io.EOF) { break }
+    if err != nil { log.Fatal(err) }
+    switch ev.Type {
+    case "stdout", "stderr":
+        fmt.Print(ev.Text)
+    case "result":
+        fmt.Println("result:", ev.Text, len(ev.PNG), len(ev.HTML))
+    case "error":
+        fmt.Println("error:", ev.Name, ev.Traceback)
+    }
+}
+```
+
+持久化解释器上下文：`CreateContext`、`ListContexts`、`GetContext`、`RestartContext`、`DeleteContext`。
+
+### Secrets、Volumes、Events、Webhooks、Metrics 与 Desktop *（vNEXT 新增）*
+
+```go
+// Secrets（只写；值永不离开网关）
+sec, _ := c.CreateSecret(ctx, "OPENAI_KEY", "sk-...")
+page, _ := c.ListSecretsPage(ctx, client.ListSecretsOptions{Limit: 50}) // nextToken 来自 header/body
+all, _ := c.ListSecrets(ctx)                                           // 自动翻页
+_, _ = c.UpdateSecret(ctx, sec.SecretID, "sk-new")
+_ = c.DeleteSecret(ctx, sec.SecretID)
+placeholder := client.FillSecret("OPENAI_KEY") // ${e2b.secrets.OPENAI_KEY}
+
+// Volumes + 内容端点（token 自动从 GetVolume 获取）
+vol, _ := c.CreateVolume(ctx, "datasets")
+_ = c.WriteVolumeFile(ctx, vol.VolumeID, "/a.txt", []byte("x"), &client.WriteVolumeFileOptions{Force: true})
+data, _ := c.ReadVolumeFile(ctx, vol.VolumeID, "/a.txt")
+_ = c.DeleteVolume(ctx, vol.VolumeID)
+
+// 生命周期事件（自动翻页 + 原始分页）
+evts, _ := c.ListEvents(ctx, client.ListEventsOptions{EventType: "sandbox.lifecycle.created"})
+mine, _ := sb.ListEvents(ctx, client.ListSandboxEventsOptions{Limit: 20})
+
+// Webhooks
+hook, _ := c.CreateWebhook(ctx, client.CreateWebhookRequest{Name: "audit", URL: "https://hooks.example/x", Events: []string{"sandbox.lifecycle.created"}})
+off := false
+_, _ = c.UpdateWebhook(ctx, hook.ID, client.UpdateWebhookRequest{Enabled: &off, RotateSecret: true})
+_ = c.DeleteWebhook(ctx, hook.ID)
+
+// Metrics 与 Desktop
+metrics, _ := sb.GetMetrics(ctx, &client.GetMetricsOptions{Start: time.Now().Add(-5 * time.Minute)})
+desk, _ := sb.StartDesktop(ctx, client.StartDesktopOptions{Transport: "webrtc"})
+_ = sb.StopDesktop(ctx)
+```
+
+`SecretInfo` 与 `VolumeInfo` 同时兼容网关历史上用过的两种拼写（`secretID`/`id`、`currentVersion`/`version`、`volumeID`/`id`），并填充两个字段，调用方可以统一使用 `SecretID` / `VolumeID` / `CurrentVersion`。
+
+### 运行时网络策略 *（vNEXT 新增）*
+
+```go
+pol, _ := sb.GetNetworkPolicy(ctx)
+res, _ := sb.UpdateNetworkPolicy(ctx, map[string]any{
+    "upstreamProxy": "http://proxy.corp.svc:3128",
+    "trafficAudit":   map[string]any{"maxBodyBytes": 65536},
+})
+if len(res.RequiresRestart) > 0 {
+    // 例如 trafficAudit.interceptPorts：重启 sandbox 后才生效
+}
+_, _ = c.UpdateTemplateNetworkPolicy(ctx, "ubuntu-24-04", map[string]any{"defaultAction": "Deny"})
+```
+
+patch 遵循 JSON Merge Patch（RFC 7386）：嵌套对象递归合并，`nil` 删除字段，数组整体替换。参见[零信任出站 §8](/zh/concepts/zero-trust-egress/#_8-运行时策略更新vnext-新增)。
+
 ### 错误处理
 
-所有非 `2xx`/`3xx` 的 HTTP 响应均会返回 `*client.APIError`：
+所有非 `2xx`/`3xx` 的 HTTP 响应均会返回 `*client.APIError`。网关路由返回 E2B 风格的 JSON `{"code": <status>, "message": "..."}`，`Code` 与 `Message` 会从中解析出来，无需自己处理（*vNEXT 新增*）：
 
 ```go
 var apiErr *client.APIError
 if errors.As(err, &apiErr) {
-	fmt.Printf("HTTP %d: %s\n", apiErr.StatusCode, apiErr.Body)
+	fmt.Printf("HTTP %d %s: %s\n", apiErr.StatusCode, apiErr.Message, apiErr.Body)
 }
+if client.NotFound(err)   { /* 404 */ }
+if client.Conflict(err)  { /* 409，例如对已终止 sandbox 更新策略 */ }
 ```
 
 ---

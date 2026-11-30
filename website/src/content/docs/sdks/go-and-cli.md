@@ -1,6 +1,6 @@
 ---
 title: Go SDK & CLI
-description: Idiomatic Go client library (pkg/client) and the cubepod command-line interface for sandbox lifecycle, archive sync, template builds, and WarmPools.
+description: Idiomatic Go client library (pkg/client) with a stateful Sandbox handle, streaming code interpreter, secrets/volumes/events/webhooks, runtime network policy, and the cubepod command-line interface.
 ---
 
 CubePod provides an idiomatic, zero-external-dependency Go client library (`github.com/cubeplexai/cubepod/pkg/client`) alongside the `cubepod` CLI binary (`cmd/cubepod`).
@@ -186,15 +186,123 @@ built, err := c.BuildTemplate(ctx, client.BuildTemplateRequest{
 })
 ```
 
+### `Sandbox` Handle, Streaming & Code Interpreter *(Added in vNEXT)*
+
+`client.NewSandbox(c, id)` returns a stateful handle so you do not thread the
+ID through every call. It exposes `Commands()`, `Files()` and `Code()`
+namespaces plus the lifecycle / endpoint / policy / metrics / events helpers.
+
+```go
+sb := client.NewSandbox(c, sandboxID)
+
+// Files: ReadText, Write (with explicit uid/gid/mode), Stream (io.ReadCloser)
+txt, _ := sb.Files().ReadText(ctx, "/workspace/notes.md")
+rc, err := sb.Files().Stream(ctx, "/workspace/data.bin") // caller must Close
+uid := 1000
+_ = sb.Files().Write(ctx, "/workspace/out.txt", []byte("hi"), &client.WriteFileOptions{UID: &uid, Mode: "0644"})
+
+// Commands: Start in background, then tail until exit
+bg, _ := sb.Commands().Start(ctx, client.RunCommandRequest{Command: "python3 -u train.py"})
+final, err := sb.Commands().Stream(ctx, bg.ID, func(chunk string) { fmt.Print(chunk) })
+fmt.Println("exit:", *final.ExitCode)
+```
+
+Code Interpreter (`POST /sandboxes/{id}/code/execute`) streams NDJSON events.
+`RunCode` aggregates them into an `ExecutionResult`; `RunCodeStream` hands
+you the raw iterator for real-time consumption:
+
+```go
+res, err := sb.Code().Run(ctx, "print(1+1)", &client.RunCodeOptions{Language: "python"})
+fmt.Println(res.Stdout, res.Results, res.Error)
+
+stream, err := sb.Code().Stream(ctx, "import time\nfor i in range(3): print(i)", nil)
+defer stream.Close()
+for {
+    ev, err := stream.Next()
+    if errors.Is(err, io.EOF) { break }
+    if err != nil { log.Fatal(err) }
+    switch ev.Type {
+    case "stdout", "stderr":
+        fmt.Print(ev.Text)
+    case "result":
+        fmt.Println("result:", ev.Text, len(ev.PNG), len(ev.HTML))
+    case "error":
+        fmt.Println("error:", ev.Name, ev.Traceback)
+    }
+}
+```
+
+Persistent interpreter contexts: `CreateContext`, `ListContexts`,
+`GetContext`, `RestartContext`, `DeleteContext`.
+
+### Secrets, Volumes, Events, Webhooks, Metrics & Desktop *(Added in vNEXT)*
+
+```go
+// Secrets (write-only; the value never leaves the gateway)
+sec, _ := c.CreateSecret(ctx, "OPENAI_KEY", "sk-...")
+page, _ := c.ListSecretsPage(ctx, client.ListSecretsOptions{Limit: 50}) // nextToken from header/body
+all, _ := c.ListSecrets(ctx)                                           // auto-paginates
+_, _ = c.UpdateSecret(ctx, sec.SecretID, "sk-new")
+_ = c.DeleteSecret(ctx, sec.SecretID)
+placeholder := client.FillSecret("OPENAI_KEY") // ${e2b.secrets.OPENAI_KEY}
+
+// Volumes + content endpoint (token fetched from GetVolume automatically)
+vol, _ := c.CreateVolume(ctx, "datasets")
+_ = c.WriteVolumeFile(ctx, vol.VolumeID, "/a.txt", []byte("x"), &client.WriteVolumeFileOptions{Force: true})
+data, _ := c.ReadVolumeFile(ctx, vol.VolumeID, "/a.txt")
+_ = c.DeleteVolume(ctx, vol.VolumeID)
+
+// Lifecycle events (auto-paginating convenience + raw pages)
+evts, _ := c.ListEvents(ctx, client.ListEventsOptions{EventType: "sandbox.lifecycle.created"})
+mine, _ := sb.ListEvents(ctx, client.ListSandboxEventsOptions{Limit: 20})
+
+// Webhooks
+hook, _ := c.CreateWebhook(ctx, client.CreateWebhookRequest{Name: "audit", URL: "https://hooks.example/x", Events: []string{"sandbox.lifecycle.created"}})
+off := false
+_, _ = c.UpdateWebhook(ctx, hook.ID, client.UpdateWebhookRequest{Enabled: &off, RotateSecret: true})
+_ = c.DeleteWebhook(ctx, hook.ID)
+
+// Metrics & desktop
+metrics, _ := sb.GetMetrics(ctx, &client.GetMetricsOptions{Start: time.Now().Add(-5 * time.Minute)})
+desk, _ := sb.StartDesktop(ctx, client.StartDesktopOptions{Transport: "webrtc"})
+_ = sb.StopDesktop(ctx)
+```
+
+`SecretInfo` and `VolumeInfo` accept both spellings the gateway has used
+(`secretID`/`id`, `currentVersion`/`version`, `volumeID`/`id`) and fill both
+fields, so callers can rely on `SecretID` / `VolumeID` / `CurrentVersion`.
+
+### Runtime Network Policy *(Added in vNEXT)*
+
+```go
+pol, _ := sb.GetNetworkPolicy(ctx)
+res, _ := sb.UpdateNetworkPolicy(ctx, map[string]any{
+    "upstreamProxy": "http://proxy.corp.svc:3128",
+    "trafficAudit":   map[string]any{"maxBodyBytes": 65536},
+})
+if len(res.RequiresRestart) > 0 {
+    // e.g. trafficAudit.interceptPorts: takes effect after the sandbox restarts
+}
+_, _ = c.UpdateTemplateNetworkPolicy(ctx, "ubuntu-24-04", map[string]any{"defaultAction": "Deny"})
+```
+
+The patch follows JSON Merge Patch (RFC 7386): nested objects merge, `nil`
+deletes a member and arrays replace wholesale. See
+[Zero-Trust Egress §8](/concepts/zero-trust-egress/#_8-runtime-policy-updates-added-in-vnext).
+
 ### Error Handling
 
-Non-2xx/3xx HTTP responses return `*client.APIError`:
+Non-2xx/3xx HTTP responses return `*client.APIError`. Gateway routes answer
+with the E2B JSON shape `{"code": <status>, "message": "..."}`; `Code` and
+`Message` are parsed out of it so you do not have to (*Added in vNEXT*):
 
 ```go
 var apiErr *client.APIError
 if errors.As(err, &apiErr) {
-	fmt.Printf("HTTP %d: %s\n", apiErr.StatusCode, apiErr.Body)
+	fmt.Printf("HTTP %d %s: %s\n", apiErr.StatusCode, apiErr.Message, apiErr.Body)
 }
+if client.NotFound(err)   { /* 404 */ }
+if client.Conflict(err)  { /* 409, e.g. policy update on a terminated sandbox */ }
 ```
 
 ---

@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,12 +41,27 @@ type SandboxVolumeMount struct {
 }
 
 // CreateSandboxRequest specifies the parameters for provisioning a sandbox.
+//
+// Fields mirror POST /sandboxes: the top-level scalars are sent as-is and the
+// egress-related fields (VolumeKey, WarmPoolRef, Resource, NetworkPolicy,
+// SecretBindings) are nested under "extension" like the Python and TypeScript
+// SDKs do.
 type CreateSandboxRequest struct {
-	TemplateID    string                 `json:"templateID"`
-	VolumeKey     string                 `json:"volumeKey,omitempty"`
-	VolumeMounts  []SandboxVolumeMount   `json:"volumeMounts,omitempty"`
-	Metadata      map[string]string      `json:"metadata,omitempty"`
-	NetworkPolicy map[string]interface{} `json:"networkPolicy,omitempty"`
+	TemplateID     string                 `json:"templateID"`
+	TimeoutSeconds *int                   `json:"timeoutSeconds,omitempty"`
+	Metadata       map[string]string      `json:"metadata,omitempty"`
+	Network        map[string]interface{} `json:"network,omitempty"`
+	VolumeMounts   []SandboxVolumeMount   `json:"volumeMounts,omitempty"`
+	AutoPause      bool                   `json:"autoPause,omitempty"`
+	AutoResume     bool                   `json:"autoResume,omitempty"`
+	EnvVars        map[string]string      `json:"envVars,omitempty"`
+	RootfsSize     string                 `json:"rootfsSize,omitempty"`
+	WorkspaceSize  string                 `json:"workspaceSize,omitempty"`
+	VolumeKey      string                 `json:"volumeKey,omitempty"`
+	WarmPoolRef    string                 `json:"warmPoolRef,omitempty"`
+	Resource       map[string]string      `json:"resource,omitempty"`
+	NetworkPolicy  map[string]interface{} `json:"networkPolicy,omitempty"`
+	SecretBindings []map[string]any       `json:"secretBindings,omitempty"`
 }
 
 // RunCommandRequest parameters for in-sandbox command execution.
@@ -286,13 +302,42 @@ func WithTimeout(timeout time.Duration) Option {
 }
 
 // APIError represents an HTTP error response from the CubePod API.
+//
+// Gateway routes return an E2B-shaped JSON body {"code": <status>,
+// "message": "..."}; when present, Code and Message are populated so callers
+// can branch on them without parsing Body.
 type APIError struct {
 	StatusCode int
+	Code       int
+	Message    string
 	Body       string
 }
 
 func (e *APIError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("cubepod error (HTTP %d): %s", e.StatusCode, e.Message)
+	}
 	return fmt.Sprintf("cubepod error (HTTP %d): %s", e.StatusCode, e.Body)
+}
+
+// Is reports whether the error is an APIError with the given HTTP status.
+func (e *APIError) Is(target error) bool {
+	other, ok := target.(*APIError)
+	return ok && other.StatusCode == e.StatusCode
+}
+
+// NotFound reports whether the error is an HTTP 404 from the gateway.
+func NotFound(err error) bool { return statusIs(err, http.StatusNotFound) }
+
+// Conflict reports whether the error is an HTTP 409 from the gateway.
+func Conflict(err error) bool { return statusIs(err, http.StatusConflict) }
+
+// TooManyRequests reports whether the error is an HTTP 429 from the gateway.
+func TooManyRequests(err error) bool { return statusIs(err, http.StatusTooManyRequests) }
+
+func statusIs(err error, code int) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == code
 }
 
 // Client is the Go client for interacting with the CubePod Control Plane Gateway.
@@ -343,7 +388,23 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if resp.StatusCode >= 400 {
 		defer resp.Body.Close()
 		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, &APIError{StatusCode: resp.StatusCode, Body: string(bodyBytes)}
+		apiErr := &APIError{StatusCode: resp.StatusCode, Body: string(bodyBytes)}
+		var e2b struct {
+			Code    any    `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(bodyBytes, &e2b) == nil && e2b.Message != "" {
+			switch v := e2b.Code.(type) {
+			case float64:
+				apiErr.Code = int(v)
+			case string:
+				if n, err := strconv.Atoi(v); err == nil {
+					apiErr.Code = n
+				}
+			}
+			apiErr.Message = e2b.Message
+		}
+		return nil, apiErr
 	}
 	return resp, nil
 }
@@ -368,18 +429,56 @@ func (c *Client) Health(ctx context.Context) (map[string]any, error) {
 
 // CreateSandbox provisions a new persistent MicroVM sandbox.
 func (c *Client) CreateSandbox(ctx context.Context, createReq CreateSandboxRequest) (*SandboxRecord, error) {
+	type extension struct {
+		VolumeKey     string                 `json:"volumeKey,omitempty"`
+		WarmPoolRef   string                 `json:"warmPoolRef,omitempty"`
+		Resource      map[string]string      `json:"resource,omitempty"`
+		NetworkPolicy map[string]interface{} `json:"networkPolicy,omitempty"`
+	}
 	payload := map[string]interface{}{
 		"templateID": createReq.TemplateID,
 		"metadata":   createReq.Metadata,
 	}
-	if createReq.VolumeKey != "" {
-		payload["extension"] = map[string]string{"volumeKey": createReq.VolumeKey}
+	if createReq.TimeoutSeconds != nil {
+		payload["timeoutSeconds"] = *createReq.TimeoutSeconds
+	}
+	if createReq.Network != nil {
+		payload["network"] = createReq.Network
 	}
 	if len(createReq.VolumeMounts) > 0 {
 		payload["volumeMounts"] = createReq.VolumeMounts
 	}
-	if createReq.NetworkPolicy != nil {
-		payload["networkPolicy"] = createReq.NetworkPolicy
+	if createReq.AutoPause {
+		payload["autoPause"] = true
+	}
+	if createReq.AutoResume {
+		payload["autoResume"] = true
+	}
+	if len(createReq.EnvVars) > 0 {
+		payload["envVars"] = createReq.EnvVars
+	}
+	if createReq.RootfsSize != "" {
+		payload["rootfsSize"] = createReq.RootfsSize
+	}
+	if createReq.WorkspaceSize != "" {
+		payload["workspaceSize"] = createReq.WorkspaceSize
+	}
+	ext := extension{
+		VolumeKey:     createReq.VolumeKey,
+		WarmPoolRef:   createReq.WarmPoolRef,
+		Resource:      createReq.Resource,
+		NetworkPolicy: createReq.NetworkPolicy,
+	}
+	if len(createReq.SecretBindings) > 0 {
+		np := map[string]interface{}{}
+		for k, v := range ext.NetworkPolicy {
+			np[k] = v
+		}
+		np["secretBindings"] = createReq.SecretBindings
+		ext.NetworkPolicy = np
+	}
+	if ext.VolumeKey != "" || ext.WarmPoolRef != "" || len(ext.Resource) > 0 || ext.NetworkPolicy != nil {
+		payload["extension"] = ext
 	}
 	buf, err := json.Marshal(payload)
 	if err != nil {
