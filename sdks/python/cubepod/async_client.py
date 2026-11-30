@@ -810,6 +810,51 @@ class AsyncCubePod:
         return [_parse_sandbox_metric(item) for item in _json_list(resp, "metrics")]
 
     # ------------------------------------------------------------------
+    # Network policy (runtime updates) — *Added in vNEXT*
+    # ------------------------------------------------------------------
+
+    async def get_network_policy(self, sandbox_id: str) -> dict[str, Any]:
+        """Return the effective network policy of a sandbox.
+
+        The response has the shape ``{"networkPolicy": {...}, "requiresRestart": [],
+        "propagation": "async"}``; ``networkPolicy`` is ``None`` when no policy applies.
+        """
+        resp = await self._request("GET", f"/sandboxes/{quote(sandbox_id, safe='')}/network-policy")
+        resp.raise_for_status()
+        return _json_dict(resp)
+
+    async def update_network_policy(self, sandbox_id: str, patch: Mapping[str, Any]) -> dict[str, Any]:
+        """Merge-patch a running sandbox's network policy.
+
+        ``patch`` follows JSON Merge Patch (RFC 7386): nested objects merge,
+        ``None`` removes a member and arrays replace wholesale. The returned
+        ``requiresRestart`` lists fields that only take effect after a restart.
+        """
+        resp = await self._request(
+            "POST",
+            f"/sandboxes/{quote(sandbox_id, safe='')}/network-policy",
+            json=dict(patch),
+        )
+        resp.raise_for_status()
+        return _json_dict(resp)
+
+    async def get_template_network_policy(self, template_id: str) -> dict[str, Any]:
+        """Return the network policy that new sandboxes inherit from a template."""
+        resp = await self._request("GET", f"/templates/{quote(template_id, safe='')}/network-policy")
+        resp.raise_for_status()
+        return _json_dict(resp)
+
+    async def update_template_network_policy(self, template_id: str, patch: Mapping[str, Any]) -> dict[str, Any]:
+        """Merge-patch a template's network policy. Running sandboxes are untouched."""
+        resp = await self._request(
+            "POST",
+            f"/templates/{quote(template_id, safe='')}/network-policy",
+            json=dict(patch),
+        )
+        resp.raise_for_status()
+        return _json_dict(resp)
+
+    # ------------------------------------------------------------------
     # Secrets (CEP-0027)
     # ------------------------------------------------------------------
 

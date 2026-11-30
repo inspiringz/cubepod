@@ -17,6 +17,8 @@ import {
   ForkSandboxOptions,
   GetCommandLogsOptions,
   GetMetricsOptions,
+  NetworkPolicyPatch,
+  NetworkPolicyResponse,
   LifecycleEvent,
   ListSandboxEventsOptions,
   PanelEndpoint,
@@ -103,6 +105,10 @@ export class Sandbox {
     options?: RequestOptions,
   ): Promise<PanelEndpoint>;
   getMetrics(metricsOptions?: GetMetricsOptions, options?: RequestOptions): Promise<SandboxMetric[]>;
+  /** Read this sandbox's effective network policy. Added in vNEXT. */
+  getNetworkPolicy(options?: RequestOptions): Promise<NetworkPolicyResponse>;
+  /** Merge-patch this sandbox's network policy. Added in vNEXT. */
+  updateNetworkPolicy(patch: NetworkPolicyPatch, options?: RequestOptions): Promise<NetworkPolicyResponse>;
   listEventsPage(
     filterOptions?: ListSandboxEventsOptions,
     options?: RequestOptions,

@@ -1668,6 +1668,75 @@ export class CubePodClient {
     return Array.isArray(data) ? data : (data?.metrics ?? []);
   }
 
+  /**
+   * Read a sandbox's effective network policy (`GET /sandboxes/{id}/network-policy`).
+   *
+   * @param {string} sandboxId
+   * @param {import('./client.d.ts').RequestOptions} [options]
+   * @returns {Promise<import('./client.d.ts').NetworkPolicyResponse>}
+   */
+  async getNetworkPolicy(sandboxId, options = {}) {
+    const resp = await this._request(
+      'GET',
+      `/sandboxes/${encodeURIComponent(sandboxId)}/network-policy`,
+      { signal: options.signal, sandboxId },
+    );
+    return (await readJsonOrUndefined(resp)) ?? { networkPolicy: null, requiresRestart: [], propagation: 'async' };
+  }
+
+  /**
+   * Merge-patch a running sandbox's network policy
+   * (`POST /sandboxes/{id}/network-policy`, JSON Merge Patch).
+   *
+   * @param {string} sandboxId
+   * @param {import('./client.d.ts').NetworkPolicyPatch} patch
+   * @param {import('./client.d.ts').RequestOptions} [options]
+   * @returns {Promise<import('./client.d.ts').NetworkPolicyResponse>}
+   */
+  async updateNetworkPolicy(sandboxId, patch, options = {}) {
+    const resp = await this._request(
+      'POST',
+      `/sandboxes/${encodeURIComponent(sandboxId)}/network-policy`,
+      { json: patch, signal: options.signal, sandboxId },
+    );
+    return (await readJsonOrUndefined(resp)) ?? { networkPolicy: null, requiresRestart: [], propagation: 'async' };
+  }
+
+  /**
+   * Read the network policy new sandboxes inherit from a template
+   * (`GET /templates/{id}/network-policy`).
+   *
+   * @param {string} templateId
+   * @param {import('./client.d.ts').RequestOptions} [options]
+   * @returns {Promise<import('./client.d.ts').NetworkPolicyResponse>}
+   */
+  async getTemplateNetworkPolicy(templateId, options = {}) {
+    const resp = await this._request(
+      'GET',
+      `/templates/${encodeURIComponent(templateId)}/network-policy`,
+      { signal: options.signal },
+    );
+    return (await readJsonOrUndefined(resp)) ?? { networkPolicy: null, requiresRestart: [], propagation: 'template' };
+  }
+
+  /**
+   * Merge-patch a template's network policy; running sandboxes are untouched
+   * (`POST /templates/{id}/network-policy`, JSON Merge Patch).
+   *
+   * @param {string} templateId
+   * @param {import('./client.d.ts').NetworkPolicyPatch} patch
+   * @param {import('./client.d.ts').RequestOptions} [options]
+   * @returns {Promise<import('./client.d.ts').NetworkPolicyResponse>}
+   */
+  async updateTemplateNetworkPolicy(templateId, patch, options = {}) {
+    const resp = await this._request(
+      'POST',
+      `/templates/${encodeURIComponent(templateId)}/network-policy`,
+      { json: patch, signal: options.signal },
+    );
+    return (await readJsonOrUndefined(resp)) ?? { networkPolicy: null, requiresRestart: [], propagation: 'template' };
+  }
+
   // ---------------------------------------------------------------------------
   // Secrets (CEP-0027)
   // ---------------------------------------------------------------------------

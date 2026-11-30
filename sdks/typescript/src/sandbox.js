@@ -256,6 +256,27 @@ export class Sandbox {
   }
 
   /**
+   * Read this sandbox's effective network policy (`GET /sandboxes/{id}/network-policy`).
+   *
+   * @param {import('./client.d.ts').RequestOptions} [options]
+   * @returns {Promise<import('./client.d.ts').NetworkPolicyResponse>}
+   */
+  async getNetworkPolicy(options = {}) {
+    return this.client.getNetworkPolicy(this.sandboxId, options);
+  }
+
+  /**
+   * Merge-patch this sandbox's network policy (`POST /sandboxes/{id}/network-policy`).
+   *
+   * @param {import('./client.d.ts').NetworkPolicyPatch} patch
+   * @param {import('./client.d.ts').RequestOptions} [options]
+   * @returns {Promise<import('./client.d.ts').NetworkPolicyResponse>}
+   */
+  async updateNetworkPolicy(patch, options = {}) {
+    return this.client.updateNetworkPolicy(this.sandboxId, patch, options);
+  }
+
+  /**
    * List lifecycle events for this sandbox with pagination metadata (`GET /sandboxes/{sandboxID}/events`).
    *
    * @param {import('./client.d.ts').ListSandboxEventsOptions} [filterOptions]

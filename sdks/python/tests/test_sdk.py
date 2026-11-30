@@ -1972,3 +1972,89 @@ class TestSecretsVolumesEventsWebhooksMetrics(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(metrics[0].mem_total, 1073741824)
             with self.assertRaises(TypeError):
                 await client.get_metrics("cpod-1", end=False)
+
+
+class TestNetworkPolicyRuntimeUpdates(unittest.TestCase):
+    """Runtime network-policy GET / merge-patch POST on the sync client."""
+
+    def test_get_and_merge_patch(self) -> None:
+        captured: list[dict[str, Any]] = []
+        policy: dict[str, Any] = {"defaultAction": "Deny", "upstreamProxy": "http://p:3128"}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(
+                {"method": request.method, "path": request.url.path, "content": request.content}
+            )
+            if request.method == "GET" and request.url.path == "/sandboxes/cpod-1/network-policy":
+                return httpx.Response(200, json={"networkPolicy": policy, "requiresRestart": [], "propagation": "async"})
+            if request.method == "POST" and request.url.path == "/sandboxes/cpod-1/network-policy":
+                patch = json.loads(request.content)
+                if "trafficAudit" in patch:
+                    policy["trafficAudit"] = patch["trafficAudit"]
+                return httpx.Response(
+                    200,
+                    json={
+                        "networkPolicy": policy,
+                        "requiresRestart": ["trafficAudit.interceptPorts"]
+                        if patch.get("trafficAudit", {}).get("interceptPorts")
+                        else [],
+                        "propagation": "async",
+                    },
+                )
+            if request.url.path == "/templates/base/network-policy" and request.method in ("GET", "POST"):
+                return httpx.Response(
+                    200, json={"networkPolicy": {"defaultAction": "Deny"}, "requiresRestart": [], "propagation": "template"}
+                )
+            return httpx.Response(404, json={"code": 404, "message": "not found"})
+
+        with CubePod(api_key="k", transport=httpx.MockTransport(handler)) as client:
+            got = client.get_network_policy("cpod-1")
+            self.assertEqual(got["networkPolicy"]["upstreamProxy"], "http://p:3128")
+            self.assertEqual(got["propagation"], "async")
+
+            patched = client.update_network_policy(
+                "cpod-1", {"trafficAudit": {"enabled": True, "interceptPorts": [80, 443]}}
+            )
+            self.assertEqual(patched["requiresRestart"], ["trafficAudit.interceptPorts"])
+            self.assertEqual(patched["networkPolicy"]["upstreamProxy"], "http://p:3128")
+            self.assertEqual(json.loads(captured[-1]["content"])["trafficAudit"]["enabled"], True)
+
+            tpl = client.get_template_network_policy("base")
+            self.assertEqual(tpl["networkPolicy"]["defaultAction"], "Deny")
+            self.assertEqual(tpl["propagation"], "template")
+            client.update_template_network_policy("base", {"upstreamProxy": "http://proxy:8080"})
+            self.assertEqual(captured[-1]["method"], "POST")
+            self.assertEqual(captured[-1]["path"], "/templates/base/network-policy")
+
+
+class TestNetworkPolicyRuntimeUpdatesAsync(unittest.IsolatedAsyncioTestCase):
+    async def test_get_and_merge_patch(self) -> None:
+        captured: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append({"method": request.method, "path": request.url.path})
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "networkPolicy": {"defaultAction": "Deny"},
+                        "requiresRestart": [],
+                        "propagation": "async",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "networkPolicy": {"defaultAction": "Deny", "upstreamProxy": "http://proxy:8080"},
+                    "requiresRestart": [],
+                    "propagation": "async",
+                },
+            )
+
+        async with AsyncCubePod(api_key="k", transport=httpx.MockTransport(handler)) as client:
+            got = await client.get_network_policy("cpod-1")
+            self.assertEqual(got["networkPolicy"]["defaultAction"], "Deny")
+            patched = await client.update_network_policy("cpod-1", {"upstreamProxy": "http://proxy:8080"})
+            self.assertEqual(patched["networkPolicy"]["upstreamProxy"], "http://proxy:8080")
+            self.assertEqual([c["method"] for c in captured], ["GET", "POST"])
+            self.assertEqual([c["path"] for c in captured], ["/sandboxes/cpod-1/network-policy"] * 2)

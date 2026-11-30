@@ -856,6 +856,7 @@ test('Template v2/v3 catalog, encodeURIComponent alias escaping, X-Next-Token, 2
 test('Secrets, Volumes, Events, Webhooks, Metrics, and Desktop WebRTC', async () => {
   /** @type {Array<{ method: string; pathname: string; search: string; headers: Record<string, string | string[] | undefined>; raw: Buffer }>} */
   const requests = [];
+  let policyForTs = /** @type {Record<string, unknown>} */ ({ defaultAction: 'Allow', upstreamProxy: 'http://p:3128' });
 
   const srv = await startServer(async (req, res) => {
     const raw = await readBody(req);
@@ -1070,6 +1071,26 @@ test('Secrets, Volumes, Events, Webhooks, Metrics, and Desktop WebRTC', async ()
       res.end(JSON.stringify({ sandboxID: 'cpod-ts-1', templateID: 'base', state: 'Running' }));
       return;
     }
+    // Runtime network policy (GET / merge-patch POST)
+    if (req.method === 'GET' && u.pathname === '/sandboxes/cpod-ts-1/network-policy') {
+      res.end(JSON.stringify({ networkPolicy: policyForTs, requiresRestart: [], propagation: 'async' }));
+      return;
+    }
+    if (req.method === 'POST' && u.pathname === '/sandboxes/cpod-ts-1/network-policy') {
+      policyForTs = { ...policyForTs, ...parsed };
+      res.end(
+        JSON.stringify({
+          networkPolicy: policyForTs,
+          requiresRestart: parsed.trafficAudit?.interceptPorts ? ['trafficAudit.interceptPorts'] : [],
+          propagation: 'async',
+        }),
+      );
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/templates/base/network-policy') {
+      res.end(JSON.stringify({ networkPolicy: { defaultAction: 'Deny' }, requiresRestart: [], propagation: 'template' }));
+      return;
+    }
     if (req.method === 'GET' && u.pathname === '/sandboxes/cpod-ts-1/metrics') {
       res.end(
         JSON.stringify([
@@ -1190,6 +1211,19 @@ test('Secrets, Volumes, Events, Webhooks, Metrics, and Desktop WebRTC', async ()
     assert.equal(sbxEvts[0].id, 'evt_ts_2');
 
     await assert.rejects(() => sbx.getMetrics({ start: /** @type {any} */ (true) }), TypeError);
+
+    // Runtime network policy: GET, merge-patch POST, requiresRestart, template policy
+    const pol = await sbx.getNetworkPolicy();
+    assert.equal(pol.networkPolicy?.upstreamProxy, 'http://p:3128');
+    assert.equal(pol.propagation, 'async');
+    const patched = await sbx.updateNetworkPolicy({ trafficAudit: { enabled: true, interceptPorts: [80, 443] } });
+    assert.equal(patched.requiresRestart[0], 'trafficAudit.interceptPorts');
+    assert.equal(requests.at(-1)?.method, 'POST');
+    assert.equal(JSON.parse(requests.at(-1)?.raw.toString('utf8') ?? '{}').trafficAudit.enabled, true);
+    assert.equal(patched.networkPolicy?.upstreamProxy, 'http://p:3128');
+    const tplPol = await client.getTemplateNetworkPolicy('base');
+    assert.equal(tplPol.networkPolicy?.defaultAction, 'Deny');
+    assert.equal(tplPol.propagation, 'template');
     await assert.rejects(
       () => client.getSecret('missing_secret'),
       (err) => err instanceof CubePodAPIError && err.statusCode === 404,

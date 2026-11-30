@@ -486,6 +486,26 @@ export interface GetMetricsOptions extends RequestOptions {
   end?: number | string | Date;
 }
 
+/**
+ * Effective network policy of a sandbox or template, as returned by
+ * `GET|POST .../network-policy`.
+ *
+ * `requiresRestart` lists policy fields the sidecar cannot hot-reload (e.g.
+ * `trafficAudit.interceptPorts`); they take effect after the sandbox restarts.
+ * Added in vNEXT.
+ */
+export interface NetworkPolicyResponse {
+  networkPolicy: Record<string, unknown> | null;
+  requiresRestart: string[];
+  propagation: 'async' | 'template';
+}
+
+/**
+ * JSON Merge Patch (RFC 7386) applied to the current network policy: nested
+ * objects merge, `null` removes a member, arrays replace wholesale.
+ */
+export type NetworkPolicyPatch = Record<string, unknown>;
+
 export interface SecretInfo {
   secretId: string;
   id: string;
@@ -731,6 +751,23 @@ export class CubePodClient {
     metricsOptions?: GetMetricsOptions,
     options?: RequestOptions,
   ): Promise<SandboxMetric[]>;
+
+  /** Read a sandbox's effective network policy. Added in vNEXT. */
+  getNetworkPolicy(sandboxId: string, options?: RequestOptions): Promise<NetworkPolicyResponse>;
+  /** Merge-patch a running sandbox's network policy. Added in vNEXT. */
+  updateNetworkPolicy(
+    sandboxId: string,
+    patch: NetworkPolicyPatch,
+    options?: RequestOptions,
+  ): Promise<NetworkPolicyResponse>;
+  /** Read the network policy new sandboxes inherit from a template. Added in vNEXT. */
+  getTemplateNetworkPolicy(templateId: string, options?: RequestOptions): Promise<NetworkPolicyResponse>;
+  /** Merge-patch a template's network policy; running sandboxes are untouched. Added in vNEXT. */
+  updateTemplateNetworkPolicy(
+    templateId: string,
+    patch: NetworkPolicyPatch,
+    options?: RequestOptions,
+  ): Promise<NetworkPolicyResponse>;
 
   fillSecret(name: string): string;
   createSecret(name: string, value: string, options?: RequestOptions): Promise<SecretInfo>;
