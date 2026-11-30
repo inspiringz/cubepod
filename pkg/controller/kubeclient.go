@@ -106,15 +106,19 @@ type KubeClient interface {
 // MemoryKubeClient is an in-memory, thread-safe implementation of KubeClient
 // for unit testing and offline development.
 type MemoryKubeClient struct {
-	mu              sync.RWMutex
-	PVCs            map[string]BlockPVCManifest
-	Pods            map[string]PodManifest
-	PodPhases       map[string]string
-	IPs             map[string]string
-	Boxes           map[string]v1alpha1.PodBox
-	WarmPools       map[string]v1alpha1.PodWarmPool
-	Templates       map[string]v1alpha1.PodTemplate
-	Secrets         map[string]KubeSecret
+	mu        sync.RWMutex
+	PVCs      map[string]BlockPVCManifest
+	Pods      map[string]PodManifest
+	PodPhases map[string]string
+	IPs       map[string]string
+	Boxes     map[string]v1alpha1.PodBox
+	WarmPools map[string]v1alpha1.PodWarmPool
+	Templates map[string]v1alpha1.PodTemplate
+	Secrets   map[string]KubeSecret
+	// SecretWrites counts CreateSecret/EnsureSecret calls per namespace/name;
+	// test-only observability so tests can assert that an unchanged object was
+	// not rewritten.
+	SecretWrites    map[string]int
 	VolumeSnapshots map[string]VolumeSnapshot
 	Webhooks        map[string]v1alpha1.SandboxWebhook
 	// Events holds core/v1 Events in insertion order, bounded by MaxMemoryKubeEvents.
@@ -786,10 +790,14 @@ func (m *MemoryKubeClient) CreateSecret(_ context.Context, secret KubeSecret) er
 	if m.Secrets == nil {
 		m.Secrets = make(map[string]KubeSecret)
 	}
+	if m.SecretWrites == nil {
+		m.SecretWrites = make(map[string]int)
+	}
 	ns := secret.Metadata.Namespace
 	if ns == "" {
 		ns = "default"
 	}
+	m.SecretWrites[podKey(ns, secret.Metadata.Name)]++
 	secret.Metadata.Namespace = ns
 	if secret.APIVersion == "" {
 		secret.APIVersion = "v1"
@@ -826,7 +834,12 @@ func (m *MemoryKubeClient) EnsureSecret(_ context.Context, secret KubeSecret) er
 	if secret.Kind == "" {
 		secret.Kind = "Secret"
 	}
-	m.Secrets[podKey(ns, secret.Metadata.Name)] = copyKubeSecret(secret)
+	key := podKey(ns, secret.Metadata.Name)
+	m.Secrets[key] = copyKubeSecret(secret)
+	if m.SecretWrites == nil {
+		m.SecretWrites = make(map[string]int)
+	}
+	m.SecretWrites[key]++
 	return nil
 }
 

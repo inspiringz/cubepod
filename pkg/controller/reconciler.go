@@ -349,17 +349,21 @@ type keyedMutex struct {
 // Reconciler manages the lifecycle of PodBox instances, pre-attached PodWarmPools,
 // and dual Raw Block PVCs.
 type Reconciler struct {
-	mu                       sync.RWMutex
-	boxLocksMu               sync.Mutex
-	boxLocks                 map[string]*keyedMutex
-	poolLocksMu              sync.Mutex
-	poolLocks                map[string]*keyedMutex
-	podBoxEventsDisabled     bool
-	boxes                    map[string]*v1alpha1.PodBoxStatus
-	specs                    map[string]v1alpha1.PodBoxSpec
-	resolvedImages           map[string]string
-	boxAnnotations           map[string]map[string]string
-	boxResourceVersions      map[string]string
+	mu                   sync.RWMutex
+	boxLocksMu           sync.Mutex
+	boxLocks             map[string]*keyedMutex
+	poolLocksMu          sync.Mutex
+	poolLocks            map[string]*keyedMutex
+	podBoxEventsDisabled bool
+	boxes                map[string]*v1alpha1.PodBoxStatus
+	specs                map[string]v1alpha1.PodBoxSpec
+	resolvedImages       map[string]string
+	boxAnnotations       map[string]map[string]string
+	boxResourceVersions  map[string]string
+	// egressPolicyHashes records the serialized policy last written to each
+	// box's egress-mtls Secret, so a running box only hits the Secret API
+	// when its NetworkPolicy actually changed.
+	egressPolicyHashes       map[string]string
 	templates                map[string]v1alpha1.PodTemplateSpec
 	warmPools                map[string]*warmPoolState
 	warmCounter              int64
@@ -2182,7 +2186,7 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 					},
 					func() error {
 						if tpl.Egress.Enabled && spec.DesiredState != v1alpha1.DesiredStatePaused {
-							secErr = ensureEgressSecretsWithClient(ctx, kc, ns, egressCA, upstreamCAPEM, name, spec, true)
+							secErr = r.ensureEgressSecretsForBox(ctx, kc, ns, egressCA, upstreamCAPEM, name, spec, true)
 							if secErr == nil {
 								coldEgressPrepared = true
 							}
@@ -2238,7 +2242,7 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 					},
 					func() error {
 						if tpl.Egress.Enabled && spec.DesiredState != v1alpha1.DesiredStatePaused {
-							secErr = ensureEgressSecretsWithClient(ctx, kc, ns, egressCA, upstreamCAPEM, name, spec, true)
+							secErr = r.ensureEgressSecretsForBox(ctx, kc, ns, egressCA, upstreamCAPEM, name, spec, true)
 							if secErr == nil {
 								coldEgressPrepared = true
 							}
@@ -2295,7 +2299,7 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 				},
 				func() error {
 					if tpl.Egress.Enabled && spec.DesiredState != v1alpha1.DesiredStatePaused {
-						secErr = ensureEgressSecretsWithClient(ctx, kc, ns, egressCA, upstreamCAPEM, name, spec, true)
+						secErr = r.ensureEgressSecretsForBox(ctx, kc, ns, egressCA, upstreamCAPEM, name, spec, true)
 						if secErr == nil {
 							coldEgressPrepared = true
 						}
@@ -2394,7 +2398,7 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 		_ = runParallel(
 			func() error {
 				if tpl.Egress.Enabled && !coldEgressPrepared {
-					secErr = ensureEgressSecretsWithClient(ctx, kc, ns, egressCA, upstreamCAPEM, name, spec, false)
+					secErr = r.ensureEgressSecretsForBox(ctx, kc, ns, egressCA, upstreamCAPEM, name, spec, false)
 				}
 				return nil
 			},
@@ -2517,6 +2521,19 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 			localStatus.Phase = v1alpha1.PodBoxPhaseRunning
 			localStatus.LastActivityAt = &now
 			localStatus.PausedAt = nil
+			// A running pod's egress policy lives in its egress-mtls Secret and
+			// is hot-reloaded by the sidecar. Re-sync only when the serialized
+			// policy changed since the last write, so the 2s reconcile loop does
+			// not turn into Secret API traffic.
+			if tpl.Egress.Enabled && kc != nil && spec.DesiredState != v1alpha1.DesiredStatePaused {
+				if hash, hErr := networkPolicyHash(spec.NetworkPolicy); hErr == nil && r.egressPolicyHashFor(name) != hash {
+					if secErr := r.ensureEgressSecretsForBox(ctx, kc, ns, egressCA, upstreamCAPEM, name, spec, false); secErr != nil {
+						slog.Warn("failed to sync egress policy to Secret; sidecar keeps previous policy", "box", name, "err", secErr)
+					} else {
+						slog.Info("egress policy updated for running sandbox", "box", name)
+					}
+				}
+			}
 		} else {
 			if leaseID != "" {
 				r.rememberVolumeNFSLease(name, leaseID)
@@ -2927,6 +2944,51 @@ func isMITMCACertValid(certPEM []byte, margin time.Duration) bool {
 	}
 	now := time.Now()
 	return !now.Before(cert.NotBefore) && now.Add(margin).Before(cert.NotAfter)
+}
+
+// ensureEgressSecretsForBox wraps ensureEgressSecretsWithClient and records
+// the serialized policy hash on success, so the running-pod branch only
+// touches the Secret again when the policy actually changes.
+func (r *Reconciler) ensureEgressSecretsForBox(
+	ctx context.Context,
+	kc KubeClient,
+	ns string,
+	egressCA *egress.CA,
+	upstreamCAPEM []byte,
+	boxName string,
+	spec v1alpha1.PodBoxSpec,
+	skipExistingCheck bool,
+) error {
+	err := ensureEgressSecretsWithClient(ctx, kc, ns, egressCA, upstreamCAPEM, boxName, spec, skipExistingCheck)
+	if err != nil {
+		return err
+	}
+	if hash, hErr := networkPolicyHash(spec.NetworkPolicy); hErr == nil {
+		r.mu.Lock()
+		if r.egressPolicyHashes == nil {
+			r.egressPolicyHashes = make(map[string]string)
+		}
+		r.egressPolicyHashes[boxName] = hash
+		r.mu.Unlock()
+	}
+	return nil
+}
+
+// egressPolicyHashFor returns the serialized-policy hash last written for the box.
+func (r *Reconciler) egressPolicyHashFor(boxName string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.egressPolicyHashes[boxName]
+}
+
+func networkPolicyHash(policy *v1alpha1.NetworkPolicySpec) (string, error) {
+	policyJSON, err := serializeNetworkPolicy(policy)
+	if err != nil {
+		return "", err
+	}
+	h := fnv.New64a()
+	_, _ = h.Write(policyJSON)
+	return strconv.FormatUint(h.Sum64(), 16), nil
 }
 
 func ensureEgressSecretsWithClient(
