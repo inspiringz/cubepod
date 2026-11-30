@@ -120,8 +120,10 @@ curl -X POST "$CUBEPOD_URL/sandboxes/$SANDBOX_ID/network-policy" \
 Propagation for a running sandbox is **asynchronous and non-disruptive**: the
 gateway writes the merged policy to `PodBox.spec.networkPolicy`, the controller
 updates the `<sandboxID>-egress-mtls` Secret, kubelet syncs the volume, and the
-sidecar picks up the new `policy.json` within ~15 seconds of the sync. The Pod
-is not recreated and in-flight connections are not interrupted.
+sidecar (15s poll on the file's content hash) picks up the new `policy.json`
+after the sync. Measured on k3s: 15–75 seconds end to end depending on where
+in kubelet's sync period the write lands. The Pod is not recreated and
+in-flight connections are not interrupted.
 
 | Field | Hot-reload |
 |---|---|

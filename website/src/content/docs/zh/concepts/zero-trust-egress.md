@@ -114,7 +114,7 @@ curl -X POST "$CUBEPOD_URL/sandboxes/$SANDBOX_ID/network-policy" \
 # {"networkPolicy":{...},"requiresRestart":[],"propagation":"async"}
 ```
 
-运行中 sandbox 的传播是**异步且无中断的**：网关把合并后的策略写入 `PodBox.spec.networkPolicy`，controller 更新 `<sandboxID>-egress-mtls` Secret，kubelet 同步卷，边车在同步完成后约 15 秒内加载新的 `policy.json`。Pod 不会重建，进行中的连接不会中断。
+运行中 sandbox 的传播是**异步且无中断的**：网关把合并后的策略写入 `PodBox.spec.networkPolicy`，controller 更新 `<sandboxID>-egress-mtls` Secret，kubelet 同步卷，边车（每 15 秒按内容哈希轮询）在同步后加载新的 `policy.json`。k3s 上实测端到端 15–75 秒，取决于写入落在 kubelet 同步周期的哪个位置。Pod 不会重建，进行中的连接不会中断。
 
 | 字段 | 热加载 |
 |---|---|

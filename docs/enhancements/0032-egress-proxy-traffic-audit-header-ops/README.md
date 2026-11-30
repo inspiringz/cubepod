@@ -660,6 +660,16 @@ Alert on `queue_drops > 0` for 5m and on `emit_errors` rate above zero for 10m.
   with JSON Merge Patch semantics and a `requiresRestart` hint. Python and
   TypeScript SDKs expose `get/update_network_policy` and
   `get/updateNetworkPolicy`.
+- 2026-11-30: Verified on the k3s + kata-qemu test bed with the fork's
+  `main-57653aa` images: enabling audit, switching and removing an upstream
+  proxy, replacing `User-Agent` except on a bypass host, `requiresRestart`
+  for `interceptPorts`, sibling preservation on a partial patch and a rejected
+  invalid patch all pass with the sidecar at `restartCount=0`; the Secret's
+  `resourceVersion` changes exactly once per patch and not at all otherwise.
+  End-to-end reload latency measured 15–75s (kubelet sync period + 15s poll).
+  Fixed during the test: the sidecar panicked on a start-up policy without a
+  `trafficAudit` block, and refused to build the emitter when the recorder URL
+  arrived only through the policy (the flag is now just the default).
 
 ---
 
