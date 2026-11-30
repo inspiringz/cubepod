@@ -61,16 +61,37 @@ func (c *Client) RefreshSandbox(ctx context.Context, sandboxID string) (*Sandbox
 
 // StreamFile opens a sandbox file as a stream. The returned ReadCloser must
 // be closed by the caller. Reading a missing file fails with a 404 APIError.
+//
+// Stream requests bypass the client's overall http.Client.Timeout so a large
+// file is not cut off; use the context to bound the transfer instead.
 func (c *Client) StreamFile(ctx context.Context, sandboxID, path string) (io.ReadCloser, error) {
 	req, err := c.newRequest(ctx, http.MethodGet, fmt.Sprintf("/sandboxes/%s/files?path=%s", url.PathEscape(sandboxID), url.QueryEscape(path)), nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.do(req)
+	resp, err := c.doStream(req)
 	if err != nil {
 		return nil, err
 	}
 	return resp.Body, nil
+}
+
+// doStream is do() for long-lived responses: it runs the request with the
+// per-request client timeout cleared so Client.Timeout (default 60s) does not
+// terminate a stream. The caller's context is the only deadline.
+func (c *Client) doStream(req *http.Request) (*http.Response, error) {
+	resp, err := c.streamClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	return resp, checkResponse(resp)
+}
+
+// streamClient returns a shallow copy of the http client without Timeout.
+func (c *Client) streamClient() *http.Client {
+	sc := *c.httpClient
+	sc.Timeout = 0
+	return &sc
 }
 
 // ReadTextFile reads a sandbox file and decodes it as UTF-8 text.

@@ -204,7 +204,9 @@ _ = sb.Files().Write(ctx, "/workspace/out.txt", []byte("hi"), &client.WriteFileO
 // Commands: Start in background, then tail until exit
 bg, _ := sb.Commands().Start(ctx, client.RunCommandRequest{Command: "python3 -u train.py"})
 final, err := sb.Commands().Stream(ctx, bg.ID, func(chunk string) { fmt.Print(chunk) })
-fmt.Println("exit:", *final.ExitCode)
+if final.ExitCode != nil {
+    fmt.Println("exit:", *final.ExitCode) // final.Output holds the full output
+}
 ```
 
 Code Interpreter (`POST /sandboxes/{id}/code/execute`) streams NDJSON events.

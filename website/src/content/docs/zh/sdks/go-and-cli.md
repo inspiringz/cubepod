@@ -202,7 +202,9 @@ _ = sb.Files().Write(ctx, "/workspace/out.txt", []byte("hi"), &client.WriteFileO
 // 命令：后台启动，然后 tail 到退出
 bg, _ := sb.Commands().Start(ctx, client.RunCommandRequest{Command: "python3 -u train.py"})
 final, err := sb.Commands().Stream(ctx, bg.ID, func(chunk string) { fmt.Print(chunk) })
-fmt.Println("exit:", *final.ExitCode)
+if final.ExitCode != nil {
+    fmt.Println("exit:", *final.ExitCode) // final.Output holds the full output
+}
 ```
 
 Code Interpreter（`POST /sandboxes/{id}/code/execute`）以 NDJSON 流式返回事件。`RunCode` 把流聚合成 `ExecutionResult`；`RunCodeStream` 直接把迭代器交给调用方做实时消费：

@@ -69,21 +69,64 @@ type RunCodeOptions struct {
 }
 
 // CodeEvent is one decoded NDJSON event from /code/execute.
+//
+// The gateway and the E2B interpreter disagree on spelling for a few fields
+// (`exitCode` vs `exit_code`, `executionCount` vs `execution_count`), and
+// "result" events use the snake-case `is_main_result`. A custom unmarshaler
+// fills both views so callers never have to care.
 type CodeEvent struct {
 	Type            string `json:"type"`
 	Text            string `json:"text"`
 	Timestamp       int64  `json:"timestamp,omitempty"`
 	PNG             string `json:"png,omitempty"`
 	HTML            string `json:"html,omitempty"`
-	IsMainResult    *bool  `json:"is_main_result,omitempty"`
-	IsMainResultAlt *bool  `json:"isMainResult,omitempty"`
+	IsMainResult    *bool  `json:"-"`
+	IsMainResultAlt *bool  `json:"-"`
 	Name            string `json:"name,omitempty"`
 	Value           string `json:"value,omitempty"`
 	Traceback       string `json:"traceback,omitempty"`
 	ExitCode        *int   `json:"exitCode,omitempty"`
-	ExitCodeAlt     *int   `json:"exit_code,omitempty"`
-	ExecutionCount  *int   `json:"execution_count,omitempty"`
-	ExecutionCountA *int   `json:"executionCount,omitempty"`
+	ExitCodeAlt     *int   `json:"-"`
+	ExecutionCount  *int   `json:"executionCount,omitempty"`
+	ExecutionCountA *int   `json:"-"`
+}
+
+// UnmarshalJSON decodes both spellings into the canonical fields.
+func (e *CodeEvent) UnmarshalJSON(data []byte) error {
+	type alias CodeEvent
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	var extra struct {
+		IsMainResult   *bool `json:"is_main_result"`
+		ExitCodeAlt    *int  `json:"exit_code"`
+		ExecutionCount *int  `json:"execution_count"`
+	}
+	if err := json.Unmarshal(data, &extra); err != nil {
+		return err
+	}
+	*e = CodeEvent(a)
+	if e.IsMainResult == nil {
+		e.IsMainResult = extra.IsMainResult
+	}
+	e.IsMainResultAlt = e.IsMainResult
+	e.ExitCodeAlt = firstInt(e.ExitCode, extra.ExitCodeAlt)
+	if e.ExitCode == nil {
+		e.ExitCode = e.ExitCodeAlt
+	}
+	e.ExecutionCountA = firstInt(e.ExecutionCount, extra.ExecutionCount)
+	if e.ExecutionCount == nil {
+		e.ExecutionCount = e.ExecutionCountA
+	}
+	return nil
+}
+
+func firstInt(a, b *int) *int {
+	if a != nil {
+		return a
+	}
+	return b
 }
 
 // CodeStream is an iterator over the NDJSON events of a running execution.
@@ -155,7 +198,9 @@ func (c *Client) RunCodeStream(ctx context.Context, sandboxID, code string, opts
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/x-ndjson, application/json")
-	resp, err := c.do(req)
+	// A long-running execution must not be cut off by the client's overall
+	// Timeout; the context is the only deadline.
+	resp, err := c.doStream(req)
 	if err != nil {
 		return nil, err
 	}
@@ -172,6 +217,27 @@ func (c *Client) RunCode(ctx context.Context, sandboxID, code string, opts *RunC
 	}
 	defer stream.Close()
 	res := &ExecutionResult{Results: []CodeResult{}}
+	// Defensive: the endpoint normally streams NDJSON, but a single JSON object
+	// (or array of events) is accepted the same way the TypeScript SDK does.
+	if ct := stream.resp.Header.Get("Content-Type"); ct != "" && !strings.Contains(ct, "ndjson") && strings.Contains(ct, "json") {
+		raw, err := io.ReadAll(stream.resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		var one CodeEvent
+		if json.Unmarshal(raw, &one) == nil && one.Type != "" {
+			aggregateCodeEvent(res, &one)
+		} else {
+			var many []CodeEvent
+			if err := json.Unmarshal(raw, &many); err != nil {
+				return nil, fmt.Errorf("decode code response: %w", err)
+			}
+			for i := range many {
+				aggregateCodeEvent(res, &many[i])
+			}
+		}
+		return finishExecutionResult(res), nil
+	}
 	for {
 		ev, err := stream.Next()
 		if errors.Is(err, io.EOF) {
@@ -182,16 +248,18 @@ func (c *Client) RunCode(ctx context.Context, sandboxID, code string, opts *RunC
 		}
 		aggregateCodeEvent(res, ev)
 	}
+	return finishExecutionResult(res), nil
+}
+
+func finishExecutionResult(res *ExecutionResult) *ExecutionResult {
 	res.Stdout = strings.Join(res.Logs.Stdout, "")
 	res.Stderr = strings.Join(res.Logs.Stderr, "")
+	// Same as the TypeScript SDK: the last result's text wins, else stdout.
 	res.Text = res.Stdout
-	for i := range res.Results {
-		if res.Results[i].IsMainResult && res.Results[i].Text != "" {
-			res.Text = res.Results[i].Text
-			break
-		}
+	if n := len(res.Results); n > 0 && res.Results[n-1].Text != "" {
+		res.Text = res.Results[n-1].Text
 	}
-	return res, nil
+	return res
 }
 
 func aggregateCodeEvent(res *ExecutionResult, ev *CodeEvent) {
@@ -204,8 +272,6 @@ func aggregateCodeEvent(res *ExecutionResult, ev *CodeEvent) {
 		main := true
 		if ev.IsMainResult != nil {
 			main = *ev.IsMainResult
-		} else if ev.IsMainResultAlt != nil {
-			main = *ev.IsMainResultAlt
 		}
 		raw := map[string]any{}
 		_ = json.Unmarshal([]byte(mustJSON(ev)), &raw)
@@ -213,20 +279,13 @@ func aggregateCodeEvent(res *ExecutionResult, ev *CodeEvent) {
 			Text: ev.Text, PNG: ev.PNG, HTML: ev.HTML, IsMainResult: main, Raw: raw,
 		})
 	case "error":
-		res.Error = &CodeExecutionError{Name: ev.Name, Value: ev.Value, Traceback: ev.Traceback, ExitCode: firstInt(ev.ExitCode, ev.ExitCodeAlt)}
+		res.Error = &CodeExecutionError{Name: ev.Name, Value: ev.Value, Traceback: ev.Traceback, ExitCode: ev.ExitCode}
 		if res.Error.Name == "" {
 			res.Error.Name = "ExecutionError"
 		}
 	case "number_of_executions":
-		res.ExecutionCount = firstInt(ev.ExecutionCount, ev.ExecutionCountA)
+		res.ExecutionCount = ev.ExecutionCount
 	}
-}
-
-func firstInt(a, b *int) *int {
-	if a != nil {
-		return a
-	}
-	return b
 }
 
 func mustJSON(v any) string {
@@ -236,27 +295,39 @@ func mustJSON(v any) string {
 
 // StreamCommand tails a background command until it exits. onLine is invoked
 // for every new chunk of output (stdout and stderr interleaved as delivered
-// by podd). It returns the final CommandInfo.
+// by podd). It returns the final CommandInfo. Polling every 300ms.
 func (c *Client) StreamCommand(ctx context.Context, sandboxID, commandID string, onLine func(chunk string)) (*CommandInfo, error) {
+	return c.StreamCommandInterval(ctx, sandboxID, commandID, onLine, 300*time.Millisecond)
+}
+
+// StreamCommandInterval is StreamCommand with a custom poll interval.
+func (c *Client) StreamCommandInterval(ctx context.Context, sandboxID, commandID string, onLine func(chunk string), interval time.Duration) (*CommandInfo, error) {
+	if interval <= 0 {
+		interval = 300 * time.Millisecond
+	}
 	cursor := 0
+	var output strings.Builder
 	for {
 		logs, err := c.GetCommandLogs(ctx, sandboxID, commandID, cursor)
 		if err != nil {
 			return nil, err
 		}
-		if logs.Content != "" && onLine != nil {
-			onLine(logs.Content)
+		if logs.Content != "" {
+			output.WriteString(logs.Content)
+			if onLine != nil {
+				onLine(logs.Content)
+			}
 		}
 		cursor = logs.Cursor
 		if !logs.Running {
 			return &CommandInfo{
-				ID: logs.ID, ExitCode: logs.ExitCode, Running: false, Cursor: logs.Cursor,
+				ID: logs.ID, PID: 0, ExitCode: logs.ExitCode, Running: false, Cursor: logs.Cursor, Output: output.String(),
 			}, nil
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(300 * time.Millisecond):
+		case <-time.After(interval):
 		}
 	}
 }

@@ -20,19 +20,40 @@ import (
 )
 
 // SandboxRecord represents a managed MicroVM execution sandbox.
+//
+// Time fields are pointers because the gateway serializes Go zero times as
+// "0001-01-01T00:00:00Z"; a nil pointer means "not set".
 type SandboxRecord struct {
 	SandboxID        string            `json:"sandboxID"`
 	TemplateID       string            `json:"templateID"`
 	State            string            `json:"state"`
+	ClientID         string            `json:"clientID,omitempty"`
+	EnvdVersion      string            `json:"envdVersion,omitempty"`
+	StartedAt        *time.Time        `json:"startedAt,omitempty"`
+	EndAt            *time.Time        `json:"endAt,omitempty"`
+	CPUCount         int               `json:"cpuCount,omitempty"`
+	MemoryMB         int               `json:"memoryMB,omitempty"`
+	DiskSizeMB       int               `json:"diskSizeMB,omitempty"`
 	EnvdPort         int               `json:"envdPort"`
 	PoddURL          string            `json:"poddURL,omitempty"`
 	RootfsGeneration int64             `json:"rootfsGeneration"`
 	VolumeKey        string            `json:"volumeKey,omitempty"`
+	NetworkPolicy    map[string]any    `json:"networkPolicy,omitempty"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
-	CreatedAt        time.Time         `json:"createdAt,omitempty"`
+	CreatedAt        *time.Time        `json:"createdAt,omitempty"`
+	TimeoutSeconds   int               `json:"timeoutSeconds,omitempty"`
+	LeaseSeconds     int               `json:"leaseSeconds,omitempty"`
+	LeaseExpiresAt   *time.Time        `json:"leaseExpiresAt,omitempty"`
+	LastActivityAt   *time.Time        `json:"lastActivityAt,omitempty"`
 	AutoResumeCount  int               `json:"autoResumeCount,omitempty"`
 	Reason           string            `json:"reason,omitempty"`
 }
+
+// IsRunning reports whether the sandbox is in the running state.
+func (r *SandboxRecord) IsRunning() bool { return r != nil && strings.EqualFold(r.State, "running") }
+
+// IsPaused reports whether the sandbox is paused (Pod deleted, PVCs kept).
+func (r *SandboxRecord) IsPaused() bool { return r != nil && strings.EqualFold(r.State, "paused") }
 
 // SandboxVolumeMount identifies a named volume and its mount path inside a sandbox.
 type SandboxVolumeMount struct {
@@ -385,28 +406,34 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode >= 400 {
-		defer resp.Body.Close()
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		apiErr := &APIError{StatusCode: resp.StatusCode, Body: string(bodyBytes)}
-		var e2b struct {
-			Code    any    `json:"code"`
-			Message string `json:"message"`
-		}
-		if json.Unmarshal(bodyBytes, &e2b) == nil && e2b.Message != "" {
-			switch v := e2b.Code.(type) {
-			case float64:
-				apiErr.Code = int(v)
-			case string:
-				if n, err := strconv.Atoi(v); err == nil {
-					apiErr.Code = n
-				}
-			}
-			apiErr.Message = e2b.Message
-		}
-		return nil, apiErr
+	return resp, checkResponse(resp)
+}
+
+// checkResponse turns a non-2xx/3xx response into an *APIError, parsing the
+// E2B JSON shape {"code", "message"} when present. The body is closed on error.
+func checkResponse(resp *http.Response) error {
+	if resp.StatusCode < 400 {
+		return nil
 	}
-	return resp, nil
+	defer resp.Body.Close()
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	apiErr := &APIError{StatusCode: resp.StatusCode, Body: string(bodyBytes)}
+	var e2b struct {
+		Code    any    `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(bodyBytes, &e2b) == nil && e2b.Message != "" {
+		switch v := e2b.Code.(type) {
+		case float64:
+			apiErr.Code = int(v)
+		case string:
+			if n, err := strconv.Atoi(v); err == nil {
+				apiErr.Code = n
+			}
+		}
+		apiErr.Message = e2b.Message
+	}
+	return apiErr
 }
 
 // Health checks Gateway server availability.

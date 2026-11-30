@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -478,5 +479,89 @@ func TestSDK_CreateSandboxExtensionPayload(t *testing.T) {
 	}
 	if _, topLevel := got["networkPolicy"]; topLevel {
 		t.Fatal("networkPolicy should only be sent under extension")
+	}
+}
+
+// The gateway (exit_code / execution_count) and the E2B interpreter (is_main_result)
+// spell result fields differently; the SDK must fill the canonical field from either.
+func TestSDK_CodeEventAcceptsBothSpellings(t *testing.T) {
+	cases := []struct {
+		raw            string
+		mainResult     bool
+		exitCode       int
+		executionCount int
+	}{
+		{`{"type":"result","is_main_result":false}`, false, 0, 0},
+		{`{"type":"result","isMainResult":false}`, false, 0, 0},
+		{`{"type":"error","exit_code":7}`, true, 7, 0},
+		{`{"type":"error","exitCode":7}`, true, 7, 0},
+		{`{"type":"number_of_executions","execution_count":3}`, true, 0, 3},
+	}
+	for _, tc := range cases {
+		var ev CodeEvent
+		if err := json.Unmarshal([]byte(tc.raw), &ev); err != nil {
+			t.Fatalf("%s: %v", tc.raw, err)
+		}
+		if tc.exitCode != 0 && (ev.ExitCode == nil || *ev.ExitCode != tc.exitCode) {
+			t.Fatalf("%s: ExitCode = %v", tc.raw, ev.ExitCode)
+		}
+		if tc.executionCount != 0 && (ev.ExecutionCount == nil || *ev.ExecutionCount != tc.executionCount) {
+			t.Fatalf("%s: ExecutionCount = %v", tc.raw, ev.ExecutionCount)
+		}
+		if ev.IsMainResult != nil && *ev.IsMainResult != tc.mainResult {
+			t.Fatalf("%s: IsMainResult = %v", tc.raw, ev.IsMainResult)
+		}
+	}
+}
+
+// The code endpoint may answer with a single JSON object instead of NDJSON.
+func TestSDK_RunCodeAcceptsJSONResponse(t *testing.T) {
+	var gotLanguage string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotLanguage, _ = body["language"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"result","text":"done","is_main_result":true}`))
+	}))
+	defer srv.Close()
+	res, err := New(srv.URL).RunCode(context.Background(), "cpod-1", "1", &RunCodeOptions{Language: "python"})
+	if err != nil || res.Text != "done" || len(res.Results) != 1 || gotLanguage != "python" {
+		t.Fatalf("RunCode json fallback: %+v %v (lang=%q)", res, err, gotLanguage)
+	}
+}
+
+// Streaming requests must not be cut off by Client.Timeout; a 50ms client
+// timeout with a 150ms response must still succeed on StreamFile and RunCodeStream.
+func TestSDK_StreamsIgnoreClientTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		if strings.HasSuffix(r.URL.Path, "/code/execute") {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = w.Write([]byte(`{"type":"stdout","text":"late"}` + "\n"))
+			return
+		}
+		_, _ = w.Write([]byte("late bytes"))
+	}))
+	defer srv.Close()
+	c := New(srv.URL, WithTimeout(50*time.Millisecond))
+	ctx := context.Background()
+
+	rc, err := c.StreamFile(ctx, "cpod-1", "/f")
+	if err != nil {
+		t.Fatalf("StreamFile: %v", err)
+	}
+	b, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(b) != "late bytes" {
+		t.Fatalf("StreamFile = %q", b)
+	}
+	res, err := c.RunCode(ctx, "cpod-1", "1", nil)
+	if err != nil || res.Stdout != "late" {
+		t.Fatalf("RunCode: %+v %v", res, err)
+	}
+	// Non-stream requests keep honoring the timeout.
+	if _, err := c.GetSandbox(ctx, "cpod-1"); err == nil {
+		t.Fatal("GetSandbox should have timed out")
 	}
 }
