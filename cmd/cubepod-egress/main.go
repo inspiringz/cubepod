@@ -375,9 +375,22 @@ func main() {
 // Returns nil (audit unavailable) only when the material is missing.
 func buildAuditEmitter(policy v1alpha1.NetworkPolicySpec, sandboxID, recorderURL, certDir, serverName string, metrics *egress.Metrics) *egress.AuditEmitter {
 	auditWanted := policy.TrafficAudit != nil && policy.TrafficAudit.Enabled
+	// The policy's recorderUrl wins; the flag/env is only the default for
+	// policies that leave it empty (it can also arrive through a hot reload).
+	if policy.TrafficAudit != nil && strings.TrimSpace(policy.TrafficAudit.RecorderURL) != "" {
+		recorderURL = strings.TrimSpace(policy.TrafficAudit.RecorderURL)
+	}
 	if auditWanted && recorderURL == "" {
 		slog.Error("trafficAudit.enabled requires a recorder URL (--recorder-url or CUBEPOD_RECORDER_URL)")
 		os.Exit(1)
+	}
+	var recordBodies bool
+	var maxBodyBytes int64
+	var redactHeaders []string
+	if policy.TrafficAudit != nil {
+		recordBodies = policy.TrafficAudit.AuditRecordBodies()
+		maxBodyBytes = policy.TrafficAudit.MaxBodyBytes
+		redactHeaders = policy.TrafficAudit.RedactHeaders
 	}
 	recorderTLS, err := egress.RecorderTLSConfig(certDir)
 	if err != nil {
@@ -394,8 +407,8 @@ func buildAuditEmitter(policy v1alpha1.NetworkPolicySpec, sandboxID, recorderURL
 	return egress.NewAuditEmitter(egress.AuditConfig{
 		Enabled:       auditWanted,
 		RecorderURL:   recorderURL,
-		RecordBodies:  policy.TrafficAudit.AuditRecordBodies(),
-		MaxBodyBytes:  policy.TrafficAudit.MaxBodyBytes,
-		RedactHeaders: policy.TrafficAudit.RedactHeaders,
+		RecordBodies:  recordBodies,
+		MaxBodyBytes:  maxBodyBytes,
+		RedactHeaders: redactHeaders,
 	}, sandboxID, &http.Client{Transport: &http.Transport{TLSClientConfig: recorderTLS}}, metrics)
 }
