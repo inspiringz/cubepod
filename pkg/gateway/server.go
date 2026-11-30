@@ -654,6 +654,9 @@ func (s *Server) registerCommonRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /sandboxes/metrics", s.handleBatchSandboxMetrics)
 	mux.HandleFunc("GET /sandboxes/{sandboxID}", s.handleGetSandbox)
 	mux.HandleFunc("GET /sandboxes/{sandboxID}/metrics", s.handleGetSandboxMetrics)
+	// Network policy (read / merge-patch update). *Added in vNEXT*
+	mux.HandleFunc("GET /sandboxes/{sandboxID}/network-policy", s.handleGetSandboxNetworkPolicy)
+	mux.HandleFunc("POST /sandboxes/{sandboxID}/network-policy", s.handleUpdateSandboxNetworkPolicy)
 
 	// Official E2B 2.64.0 Volume management (API key) and content (volume token).
 	mux.HandleFunc("POST /volumes", s.handleCreateVolume)
@@ -797,6 +800,9 @@ func (s *Server) Handler() http.Handler {
 	muxOn.HandleFunc("GET /templates", s.handleE2BListTemplates)
 	muxOn.HandleFunc("GET /v2/templates", s.handleE2BListTemplatesV2)
 	muxOn.HandleFunc("GET /templates/{templateID}", s.handleGetTemplate)
+	// Template-level network policy (read / merge-patch update). *Added in vNEXT*
+	muxOn.HandleFunc("GET /templates/{templateID}/network-policy", s.handleGetTemplateNetworkPolicy)
+	muxOn.HandleFunc("POST /templates/{templateID}/network-policy", s.handleUpdateTemplateNetworkPolicy)
 	muxOn.HandleFunc("GET /templates/{seg1}/{seg2}", func(w http.ResponseWriter, r *http.Request) {
 		seg1 := r.PathValue("seg1")
 		seg2 := r.PathValue("seg2")

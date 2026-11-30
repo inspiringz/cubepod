@@ -3300,6 +3300,24 @@ func (r *Reconciler) Pause(ctx context.Context, name string) (*v1alpha1.PodBoxSt
 	return r.Reconcile(ctx, name, spec)
 }
 
+// UpdateNetworkPolicy replaces spec.NetworkPolicy of a sandbox and reconciles
+// it. For a running sandbox this re-syncs the egress-mtls Secret (policy.json)
+// without touching the Pod; the sidecar hot-reloads the file. The updated
+// spec is persisted like any other reconcile.
+func (r *Reconciler) UpdateNetworkPolicy(ctx context.Context, name string, policy *v1alpha1.NetworkPolicySpec) (*v1alpha1.PodBoxStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.RLock()
+	spec, ok := r.specs[name]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("podbox %s not found", name)
+	}
+	spec.NetworkPolicy = policy
+	return r.Reconcile(ctx, name, spec)
+}
+
 // MarkFailed transitions a PodBox to Failed in both Reconciler memory and Kubernetes,
 // clearing any active lease so Failed sandboxes never retain an active lease.
 func (r *Reconciler) MarkFailed(ctx context.Context, name, reason, message string) error {

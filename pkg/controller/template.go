@@ -1930,6 +1930,32 @@ func (r *Reconciler) SetTemplatePublic(ctx context.Context, templateID string, p
 	return nil
 }
 
+// SetTemplateNetworkPolicy replaces spec.networkPolicy of an existing
+// template (by name, id or alias) and persists it. It affects sandboxes
+// created from the template afterwards; running sandboxes keep their policy
+// until updated individually.
+func (r *Reconciler) SetTemplateNetworkPolicy(ctx context.Context, templateID string, policy *v1alpha1.NetworkPolicySpec) (*v1alpha1.PodTemplate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	tpl := r.findTemplateLocked(templateID)
+	if tpl == nil {
+		return nil, fmt.Errorf("%w: %s", ErrTemplateNotFound, templateID)
+	}
+	tpl.Spec.NetworkPolicy = policy
+	tpl.Status.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+
+	if r.kubeClient != nil {
+		if err := r.kubeClient.UpdatePodTemplate(ctx, *tpl); err != nil {
+			return nil, err
+		}
+	}
+	r.templates[tpl.Metadata.Name] = tpl.Spec
+	r.persistLocalTemplateLocked(tpl)
+	cp := *tpl
+	return &cp, nil
+}
+
 func (r *Reconciler) findTemplateLocked(nameOrID string) *v1alpha1.PodTemplate {
 	for _, obj := range r.templateObjects {
 		if obj.Status.TemplateID == nameOrID || obj.Metadata.Name == nameOrID || slices.Contains(obj.Spec.Names, nameOrID) {
