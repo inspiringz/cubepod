@@ -250,3 +250,31 @@ func TestNetworkPolicyAPI_TemplatePolicy(t *testing.T) {
 		t.Fatalf("alias GET shadowed by catch-all: %d", code)
 	}
 }
+
+// The official e2b SDK (>= 2.67) requires pausedRetentionSeconds and expiresAt
+// to be present (nullable) on ListedSandbox; omitting them breaks list().
+func TestListSandboxesCarriesNullableE2BFields(t *testing.T) {
+	reconciler := controller.NewReconciler(controller.WithDefaultEgressEnabled(true))
+	gw := gateway.NewServer(reconciler)
+	srv := httptest.NewServer(gw.Handler())
+	defer srv.Close()
+	id := createPolicyTestSandbox(t, srv.URL)
+
+	code, b := doJSON(t, "GET", srv.URL+"/sandboxes", "")
+	if code != http.StatusOK {
+		t.Fatalf("list: %d %s", code, b)
+	}
+	var raw []map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil || len(raw) != 1 {
+		t.Fatalf("list body: %v %s", err, b)
+	}
+	for _, key := range []string{"pausedRetentionSeconds", "expiresAt"} {
+		v, ok := raw[0][key]
+		if !ok || string(v) != "null" {
+			t.Fatalf("%s = %s (present=%v), want null", key, v, ok)
+		}
+	}
+	if _, ok := raw[0]["sandboxID"]; !ok || id == "" {
+		t.Fatalf("sandboxID missing in %s", b)
+	}
+}

@@ -57,11 +57,16 @@ type SandboxRecord struct {
 	TimeoutSeconds   int                         `json:"timeoutSeconds,omitempty"`
 	LeaseSeconds     int                         `json:"leaseSeconds,omitempty"`
 	LeaseExpiresAt   *time.Time                  `json:"leaseExpiresAt,omitempty"`
-	LastActivityAt   *time.Time                  `json:"lastActivityAt,omitempty"`
-	AutoResumeCount  int                         `json:"autoResumeCount"`
-	Reason           string                      `json:"reason,omitempty"`
-	WorkspaceDir     string                      `json:"-"`
-	OwnerTenantHash  string                      `json:"-"`
+	// PausedRetentionSeconds / ExpiresAt mirror the official E2B ListedSandbox
+	// fields (required and nullable since e2b 2.67). CubePod keeps a paused
+	// sandbox until it is deleted, so both are null.
+	PausedRetentionSeconds *int       `json:"pausedRetentionSeconds"`
+	ExpiresAt              *time.Time `json:"expiresAt"`
+	LastActivityAt         *time.Time `json:"lastActivityAt,omitempty"`
+	AutoResumeCount        int        `json:"autoResumeCount"`
+	Reason                 string     `json:"reason,omitempty"`
+	WorkspaceDir           string     `json:"-"`
+	OwnerTenantHash        string     `json:"-"`
 
 	lastEmittedLifecycleState string
 	explicitlyPaused          bool
