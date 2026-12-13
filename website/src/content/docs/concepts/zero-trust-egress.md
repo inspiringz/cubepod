@@ -87,7 +87,15 @@ To support horizontally scaled `cubepod-gateway` deployments (`gateway.replicaCo
 
 Prometheus metrics and liveness probes are exposed by `cubepod-egress` on **`:19090`** (`/metrics` and `/healthz`).
 
-## 7. Template-Level Network Policy *(Added in vNEXT)*
+## 7. Declarative Local-to-mTLS Forwarders (`localForwards`) *(Added in v0.8.3)*
+
+`PodTemplate.spec.egress.localForwards` (`CUBEPOD_EGRESS_LOCAL_FORWARDS` / `--local-forwards`) lets `cubepod-egress` expose loopback-only HTTP listeners inside the sandbox pod and forward requests upstream using the sidecar's per-sandbox mTLS client certificate and Vault CA without exposing private keys to the workload container.
+
+- **`listen`**: Loopback `host:port` (e.g., `127.0.0.1:8319`); non-loopback binds are rejected.
+- **`targetPath` / `targetUrl`**: Mutually exclusive HTTPS destination (`targetPath` resolves against `spec.egress.exchangeUrl`'s scheme and host).
+- **`maxBodyBytes`**: Optional request body size cap (defaults to `4 MiB`; oversized requests return `413`).
+- **`forwardHeaders`**: Optional allowlist of incoming header names forwarded upstream (`Content-Type` is always forwarded when present).
+## 8. Template-Level Network Policy *(Added in vNEXT)*
 
 `PodTemplate.spec.networkPolicy` carries an operator-level default for every sandbox created from that template: `upstreamProxy` / `proxyBypassHosts`, `headerOps`, `trafficAudit` and `sniHostMismatch`. This lets you configure a global proxy and global audit once instead of passing the full policy on every `POST /sandboxes`.
 
@@ -99,9 +107,9 @@ When a sandbox request carries its own `networkPolicy`, it is merged on top of t
 - `trafficAudit` — request fields win when set; `enabled` is sticky (a request cannot disable a template-level audit).
 - `secretBindings` / `secretRefBindings` — **never** inherited; always resolved per API key from the request.
 
-The merged policy is stored on the `PodBox` and returned in the `POST /sandboxes` response. Sandboxes created from a template with a `networkPolicy` do not claim warm-pool standbys. See [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/).
+The merged policy is stored on the `PodBox` and returned in the `POST /sandboxes` response. Sandboxes created from a template with a `networkPolicy` do not claim warm-pool standbys. See [CEP-0033](/ceps/0033-egress-proxy-traffic-audit-header-ops/).
 
-## 8. Runtime Policy Updates *(Added in vNEXT)*
+## 9. Runtime Policy Updates *(Added in vNEXT)*
 
 A sandbox's `networkPolicy` is not frozen at create time. The gateway exposes
 `GET` / `POST /sandboxes/{id}/network-policy` and `GET` / `POST /templates/{id}/network-policy`.

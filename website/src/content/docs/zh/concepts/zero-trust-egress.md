@@ -87,7 +87,15 @@ flowchart LR
 
 边车还在 **`:19090`** 暴露 `/metrics`（Prometheus）与 `/healthz` 探针端口。
 
-## 7. 模板级网络策略 *（vNEXT 新增）*
+## 7. 声明式本地到 mTLS 转发器（`localForwards`） *(v0.8.3 新增)*
+
+`PodTemplate.spec.egress.localForwards`（`CUBEPOD_EGRESS_LOCAL_FORWARDS` / `--local-forwards`）允许 `cubepod-egress` 在沙箱 Pod 内部仅监听回环地址，并使用边车自身持有的单沙箱 mTLS 客户端证书与 Vault CA 将请求转发至控制面 HTTPS 接口，从而避免向业务容器暴露私钥。
+
+- **`listen`**：回环地址与端口（如 `127.0.0.1:8319`），拒绝非回环绑定。
+- **`targetPath` / `targetUrl`**：二选一的 HTTPS 目标地址（`targetPath` 会基于 `spec.egress.exchangeUrl` 的协议与主机端口解析）。
+- **`maxBodyBytes`**：可选请求体大小上限（默认 `4 MiB`，超限返回 `413`）。
+- **`forwardHeaders`**：可选允许透传的请求头名称白名单（`Content-Type` 始终透传）。
+## 8. 模板级网络策略 *（vNEXT 新增）*
 
 `PodTemplate.spec.networkPolicy` 为基于该模板创建的每个 sandbox 提供运维级默认策略：`upstreamProxy` / `proxyBypassHosts`、`headerOps`、`trafficAudit` 与 `sniHostMismatch`。这样全局代理与全局审计只需配置一次，无需在每次 `POST /sandboxes` 时传完整策略。
 
@@ -99,9 +107,9 @@ flowchart LR
 - `trafficAudit` — 请求字段非空时优先；`enabled` 具有粘性（请求无法关闭模板级审计）。
 - `secretBindings` / `secretRefBindings` — **永不**继承，始终按 API key 从请求解析。
 
-合并后的策略会写入 `PodBox` 并在 `POST /sandboxes` 响应中返回。从带 `networkPolicy` 的模板创建的 sandbox 不会认领 warm-pool 备用实例。参见 [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/)。
+合并后的策略会写入 `PodBox` 并在 `POST /sandboxes` 响应中返回。从带 `networkPolicy` 的模板创建的 sandbox 不会认领 warm-pool 备用实例。参见 [CEP-0033](/ceps/0033-egress-proxy-traffic-audit-header-ops/)。
 
-## 8. 运行时策略更新 *（vNEXT 新增）*
+## 9. 运行时策略更新 *（vNEXT 新增）*
 
 sandbox 的 `networkPolicy` 并非创建后固定不变。网关提供
 `GET` / `POST /sandboxes/{id}/network-policy` 与 `GET` / `POST /templates/{id}/network-policy`。

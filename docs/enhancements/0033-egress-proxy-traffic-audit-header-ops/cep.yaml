@@ -1,5 +1,5 @@
 title: "Egress Upstream Proxy, Full HTTP(S) Traffic Audit, and Header Operations"
-cep-number: "0032"
+cep-number: "0033"
 authors:
   - "@cubepod-maintainers"
 owning-area: "egress"

@@ -5,7 +5,7 @@ description: Async-first and synchronous Python client (cubepod) for persistent 
 
 The official CubePod Python SDK (`cubepod`) provides both **async-first** (`AsyncCubePod`) and **synchronous** (`CubePod` / `SyncCubePod`) clients over the CubePod Control and Data Plane HTTP APIs.
 
-- **Package**: `cubepod` (`0.8.1`, Apache-2.0)
+- **Package**: `cubepod` (`0.8.4`, Apache-2.0)
 - **Python**: `>= 3.11` with inline `py.typed` type annotations
 - **Runtime dependency**: `httpx >= 0.27.0`
 
@@ -328,7 +328,7 @@ await client.delete_webhook(hook.id)
 ## Runtime Network Policy Updates *(Added in vNEXT)*
 
 Both clients expose the policy endpoints added in
-[CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/). A running
+[CEP-0033](/ceps/0033-egress-proxy-traffic-audit-header-ops/). A running
 sandbox's policy is **merge-patched in place** (RFC 7386): nested objects merge,
 `None` removes a member, lists replace wholesale. The sidecar hot-reloads the
 new policy without restarting the sandbox.

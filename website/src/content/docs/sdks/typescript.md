@@ -5,7 +5,7 @@ description: Zero-dependency TypeScript and Node.js 20+ SDK (cubepod) with high-
 
 The official CubePod TypeScript / JavaScript SDK (`cubepod`) is a **zero-dependency** ESM library built exclusively on Web and Node.js 20+ standard APIs (`fetch`, `ReadableStream`, `TextDecoder`, `Headers`, `URLSearchParams`, and `CompressionStream`). It ships complete `.d.ts` type declarations and runs on Node.js 20+, Deno, Bun, and modern edge runtimes.
 
-- **Package**: `cubepod` (`0.8.1`, Apache-2.0)
+- **Package**: `cubepod` (`0.8.4`, Apache-2.0)
 - **Module format**: Native ESM (`"type": "module"`)
 - **Engines**: `node >= 20.0.0`
 
@@ -248,7 +248,7 @@ await client.deleteWebhook(hook.id);
 ## Runtime Network Policy Updates *(Added in vNEXT)*
 
 Both `CubePodClient` and the `Sandbox` handle expose the policy endpoints from
-[CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/). The patch follows
+[CEP-0033](/ceps/0033-egress-proxy-traffic-audit-header-ops/). The patch follows
 JSON Merge Patch (RFC 7386): nested objects merge, `null` removes a member,
 arrays replace wholesale. The sidecar hot-reloads the result without restarting
 the sandbox.

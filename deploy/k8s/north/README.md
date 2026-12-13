@@ -135,7 +135,7 @@ kubectl patch podtemplates.cubepod.io base -n cubepod-workloads --type=merge -p 
 | 现象 | 原因 | 处理 |
 | :--- | :--- | :--- |
 | sandbox 里 `no such host`，egress 日志 `lookup ... no such host` | 宿主机 DNS 对 EDNS0 回 malformed；或 kubelet 把宿主机 `search localdomain` 合并进 pod 让 Go resolver 遇 NODATA 停止搜索 | `coredns-forward.yaml`；`egress-init.sh` 已自动裁剪非 `cluster.local` 的 search 域 |
-| sandbox 里 DNS 超时（不是 no such host） | Kata guest 内 nft `redirect` 的 UDP 回包 conntrack 不匹配 | `egress-init.sh` 已改为 `dnat ip to 127.0.0.1` + DNS listener 绑 loopback（CEP-0032 "Kata Guest Specifics"） |
+| sandbox 里 DNS 超时（不是 no such host） | Kata guest 内 nft `redirect` 的 UDP 回包 conntrack 不匹配 | `egress-init.sh` 已改为 `dnat ip to 127.0.0.1` + DNS listener 绑 loopback（CEP-0033 "Kata Guest Specifics"） |
 | helm install 后没有 seeded 模板 | CRD 刚建 storage 还在初始化（429），旧版静默吞错 | 已修：controller/gateway 启动时有界重试并打日志；确认 `cubepod-workloads` namespace 存在 |
 | `helm uninstall` 后 `cubepod-workloads` 消失，再 install 不重建 | Helm 三向合并认为 manifest 里有但集群没有的资源"不需要动" | `kubectl create ns cubepod-workloads`（`04` 脚本已自动处理） |
 | VG 满了 `no vg available to serve volume request` | 直接 `kubectl delete pod` 删 sandbox → PVC/LV 孤儿 | 永远用 `DELETE /sandboxes/{id}`；孤儿用 `kubectl delete pvc -l pod.cubeplex.ai/box=<id>` 清 |

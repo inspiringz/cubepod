@@ -5,7 +5,7 @@ description: 面向持久化 MicroVM 沙箱的异步优先与同步 Python 客�
 
 CubePod 官方 Python SDK（`cubepod`）针对 CubePod 控制面与数据面 HTTP API 同时提供**异步优先**（`AsyncCubePod`）和**同步**（`CubePod` / `SyncCubePod`）两套客户端。
 
-- **包名**：`cubepod`（`0.8.1`，Apache-2.0）
+- **包名**：`cubepod`（`0.8.4`，Apache-2.0）
 - **Python 版本**：`>= 3.11`，内置完整 `py.typed` 类型注解
 - **运行时依赖**：`httpx >= 0.27.0`
 
@@ -327,7 +327,7 @@ await client.delete_webhook(hook.id)
 
 ## 运行时网络策略更新 *（vNEXT 新增）*
 
-同步与异步客户端都提供 [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/) 中的策略接口。运行中 sandbox 的策略通过 **JSON Merge Patch**（RFC 7386）原地合并：嵌套对象递归合并，`None` 删除字段，列表整体替换。边车会热加载新策略，sandbox 不会重启。
+同步与异步客户端都提供 [CEP-0033](/ceps/0033-egress-proxy-traffic-audit-header-ops/) 中的策略接口。运行中 sandbox 的策略通过 **JSON Merge Patch**（RFC 7386）原地合并：嵌套对象递归合并，`None` 删除字段，列表整体替换。边车会热加载新策略，sandbox 不会重启。
 
 ```python
 from cubepod import AsyncCubePod

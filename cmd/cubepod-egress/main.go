@@ -63,6 +63,7 @@ func main() {
 		deniedHosts         = flag.String("denied-hosts", "", "Comma-separated list of denied host patterns")
 		defaultAllow        = flag.Bool("default-allow", false, "Whether default egress policy action is Allow")
 		recorderURL         = flag.String("recorder-url", "", "Audit recorder URL (https). Per-policy trafficAudit.enabled must also be true")
+		localForwardsFlag   = flag.String("local-forwards", "", "JSON array of declarative loopback-to-mTLS forwarders")
 		recorderCertDir     = flag.String("recorder-cert-dir", "", "Directory with tls.crt, tls.key, ca.crt for recorder mTLS")
 		recorderServerName  = flag.String("recorder-server-name", "", "Optional TLS server name override for the recorder")
 	)
@@ -71,6 +72,7 @@ func main() {
 	// Environment variable overrides
 	*sandboxID = envOrDefault(*sandboxID, "CUBEPOD_SANDBOX_ID", "")
 	*exchangeURL = envOrDefault(*exchangeURL, "CUBEPOD_EXCHANGE_URL", "")
+	*localForwardsFlag = envOrDefault(*localForwardsFlag, "CUBEPOD_EGRESS_LOCAL_FORWARDS", "")
 	*certFile = envOrDefault(*certFile, "CUBEPOD_CERT_FILE", "")
 	*keyFile = envOrDefault(*keyFile, "CUBEPOD_KEY_FILE", "")
 	*caFile = envOrDefault(*caFile, "CUBEPOD_CA_FILE", "")
@@ -355,6 +357,49 @@ func main() {
 				os.Exit(1)
 			}
 		}()
+	}
+
+	rawLocalForwards, err := egress.ParseLocalForwardsJSON(*localForwardsFlag)
+	if err != nil {
+		slog.Error("failed to parse localForwards", "err", err)
+		os.Exit(1)
+	}
+	if len(rawLocalForwards) > 0 {
+		if tlsConfig == nil {
+			slog.Error("localForwards configured without mTLS client certificate")
+			os.Exit(1)
+		}
+		localForwards, err := egress.ValidateLocalForwards(rawLocalForwards, *exchangeURL)
+		if err != nil {
+			slog.Error("invalid localForwards configuration", "err", err)
+			os.Exit(1)
+		}
+		mtlsClient := &http.Client{
+			Timeout: 120 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: tlsConfig,
+			},
+		}
+		for _, fwd := range localForwards {
+			fwdSrv := &http.Server{
+				Addr:              fwd.Listen,
+				Handler:           egress.NewLocalForwardHandler(fwd, mtlsClient),
+				ReadHeaderTimeout: 10 * time.Second,
+				ReadTimeout:       30 * time.Second,
+				WriteTimeout:      130 * time.Second,
+				IdleTimeout:       60 * time.Second,
+			}
+			servers = append(servers, fwdSrv)
+			listenAddr := fwd.Listen
+			targetURL := fwd.TargetURL
+			go func() {
+				slog.Info("starting local-to-mTLS forwarder", "listen", listenAddr, "targetURL", targetURL)
+				if err := fwdSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					slog.Error("local-to-mTLS forwarder failed", "listen", listenAddr, "err", err)
+					os.Exit(1)
+				}
+			}()
+		}
 	}
 
 	<-ctx.Done()

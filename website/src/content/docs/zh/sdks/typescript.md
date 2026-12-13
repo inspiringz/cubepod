@@ -5,7 +5,7 @@ description: 零依赖 TypeScript 与 Node.js 20+ SDK（cubepod），提供面�
 
 CubePod 官方 TypeScript / JavaScript SDK（`cubepod`）是一款**零运行时依赖**的纯 ESM 库，完全基于 Web 与 Node.js 20+ 标准 API（`fetch`、`ReadableStream`、`TextDecoder`、`Headers`、`URLSearchParams` 与 `CompressionStream`）实现，自带完整 `.d.ts` 类型定义，适用于 Node.js 20+、Deno、Bun 与现代边缘运行时。
 
-- **包名**：`cubepod`（`0.8.1`，Apache-2.0）
+- **包名**：`cubepod`（`0.8.4`，Apache-2.0）
 - **模块格式**：原生 ESM（`"type": "module"`）
 - **运行环境**：`node >= 20.0.0`
 
@@ -247,7 +247,7 @@ await client.deleteWebhook(hook.id);
 
 ## 运行时网络策略更新 *（vNEXT 新增）*
 
-`CubePodClient` 与 `Sandbox` 句柄都提供 [CEP-0032](/ceps/0032-egress-proxy-traffic-audit-header-ops/) 中的策略接口。patch 遵循 JSON Merge Patch（RFC 7386）：嵌套对象递归合并，`null` 删除字段，数组整体替换。边车会热加载新策略，sandbox 不会重启。
+`CubePodClient` 与 `Sandbox` 句柄都提供 [CEP-0033](/ceps/0033-egress-proxy-traffic-audit-header-ops/) 中的策略接口。patch 遵循 JSON Merge Patch（RFC 7386）：嵌套对象递归合并，`null` 删除字段，数组整体替换。边车会热加载新策略，sandbox 不会重启。
 
 ```ts
 const current = await sandbox.getNetworkPolicy();

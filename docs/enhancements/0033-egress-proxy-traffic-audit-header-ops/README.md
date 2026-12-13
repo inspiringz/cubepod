@@ -1,8 +1,8 @@
-# CEP-0032: Egress Upstream Proxy, Full HTTP(S) Traffic Audit, and Header Operations
+# CEP-0033: Egress Upstream Proxy, Full HTTP(S) Traffic Audit, and Header Operations
 
 | Field | Value |
 | :--- | :--- |
-| **CEP Number** | `0032` |
+| **CEP Number** | `0033` |
 | **Status** | `implementable` (`alpha`) |
 | **Owning Area** | `egress` |
 | **Participating Areas** | `controller`, `gateway`, `sdk` |
@@ -585,7 +585,7 @@ and the DNS listener, and are transparent on runc:
 ### Feature Enablement and Rollback
 
 - Cluster-wide kill switch `EgressProxyAudit` (default on) plus per-`PodBox` `trafficAudit.enabled`. Either can disable audit independently; `headerOps` and `proxyBypassHosts` are always-on fields with no gate.
-- In Helm the switch is `featureGates.egressProxyAudit`. Setting it to `false` makes the gateway reject any sandbox spec carrying `trafficAudit` or `headerOps` with `501`, matching the existing `TransparentEgress` pattern. No other chart value is needed: all CEP-0032 policy lives in `PodBox.spec.networkPolicy`, not in chart values.
+- In Helm the switch is `featureGates.egressProxyAudit`. Setting it to `false` makes the gateway reject any sandbox spec carrying `trafficAudit` or `headerOps` with `501`, matching the existing `TransparentEgress` pattern. No other chart value is needed: all CEP-0033 policy lives in `PodBox.spec.networkPolicy`, not in chart values.
 - Rollback is a spec edit followed by a reconcile. No PVC, `rootfsGeneration`, or `rootfs-pvc` interaction. `/workspace` is never touched.
 
 ### Rollout, Upgrade and Rollback Planning

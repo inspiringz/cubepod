@@ -8,10 +8,10 @@ runtime:
   runtimeClassName: "kata-qemu"
   defaultTemplate: "cubeplex-ubuntu24-desktop"
   # Lightweight initContainer image that injects /opt/cubepod/bin/{podd-init,podd} at Pod startup
-  poddInjectorImage: "ghcr.io/cubeplexai/cubepod-podd:v0.8.1"
-  # How podd binaries are injected into sandbox Pods: "initContainer" (default) or "hostPath" (DaemonSet-staged read-only hostPath, Added in v0.8.1)
+  poddInjectorImage: "ghcr.io/cubeplexai/cubepod-podd:v0.8.4"
+  # How podd binaries are injected into sandbox Pods: "initContainer" (default) or "hostPath" (DaemonSet-staged read-only hostPath, Added in v0.8.2)
   poddInjectionMode: "initContainer"
-  # Host directory mounted read-only at /opt/cubepod/bin when runtime.poddInjectionMode is "hostPath" (Added in v0.8.1)
+  # Host directory mounted read-only at /opt/cubepod/bin when runtime.poddInjectionMode is "hostPath" (Added in v0.8.2)
   poddHostPath: "/var/lib/cubepod/bin/active"
   # Default workload sandbox image (clean OS/tooling image without podd baked in).
   # Every seeded PodTemplate (cubeplex-ubuntu24-desktop, ubuntu-24-04, debian-12
@@ -52,7 +52,7 @@ gateway:
   image:
     registry: "ghcr.io"
     repository: "cubeplexai/cubepod-gateway"
-    tag: "v0.8.1"
+    tag: "v0.8.4"
     pullPolicy: "IfNotPresent"
   port: 8080
   livePodRouting: true
@@ -97,7 +97,7 @@ controller:
   image:
     registry: "ghcr.io"
     repository: "cubeplexai/cubepod-controller"
-    tag: "v0.8.1"
+    tag: "v0.8.4"
     pullPolicy: "IfNotPresent"
   healthzPort: 8081
   workloadNamespace: "cubepod-workloads"
@@ -122,7 +122,7 @@ egress:
   image:
     registry: "ghcr.io"
     repository: "cubeplexai/cubepod-egress"
-    tag: "v0.8.1"
+    tag: "v0.8.4"
   port: 18080
   exchangeUrl: "https://cubeplex-backend.cubeplex.svc:8443/api/v1/internal/egress/exchange"
   # Kubernetes Secret in the workload namespace that persists the egress root CA
@@ -133,7 +133,7 @@ egress:
   # Mount ca.crt as CUBEPOD_EGRESS_UPSTREAM_CA_FILE into egress sidecars
   upstreamCAEnabled: false
   # Kubernetes Secret holding tls.crt, tls.key and ca.crt for the egress sidecar's
-  # mTLS connection to the traffic recorder (CEP-0032). Optional: when empty, each
+  # mTLS connection to the traffic recorder (CEP-0033). Optional: when empty, each
   # sidecar reuses its own sandbox mTLS certificate (same egress CA, CN = sandboxID).
   auditRecorderSecret: ""
   recorder:
@@ -176,7 +176,7 @@ featureGates:
   # kernel with built-in NFSv3 (see deploy/k8s/kata/guest-kernel/fc-nfs1.pin.json).
   firecrackerVolumeNFS: true
   # Egress upstream proxy, full HTTP(S) traffic audit, and header operations
-  # (CEP-0032). Default on; the per-sandbox networkPolicy fields are still opt-in.
+  # (CEP-0033). Default on; the per-sandbox networkPolicy fields are still opt-in.
   # Set false to reject any sandbox spec carrying trafficAudit or headerOps.
   egressProxyAudit: true
 
@@ -228,7 +228,7 @@ volumes:
     image:
       registry: "ghcr.io"
       repository: "cubeplexai/cubepod-volume-nfs"
-      tag: "v0.8.1"
+      tag: "v0.8.4"
       pullPolicy: "IfNotPresent"
     port: 2049
     leasePort: 8080

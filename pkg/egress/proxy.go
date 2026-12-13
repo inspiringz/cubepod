@@ -925,6 +925,28 @@ var hopByHopHeaders = []string{
 	"Upgrade",
 }
 
+// headerHasToken reports whether header key contains a comma-separated token
+// matching token case-insensitively (RFC 9110 §7.6.1).
+func headerHasToken(h http.Header, key, token string) bool {
+	for _, v := range h.Values(key) {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// upgradeType returns the requested protocol from an HTTP/1.1 Upgrade request
+// (e.g. "websocket"), or "" if the request is not an upgrade.
+func upgradeType(h http.Header) string {
+	if !headerHasToken(h, "Connection", "upgrade") {
+		return ""
+	}
+	return strings.TrimSpace(h.Get("Upgrade"))
+}
+
 // stripHopByHopHeaders removes hop-by-hop headers (and any header named by the
 // Connection header) in place. TE is retained only when its value is "trailers".
 func stripHopByHopHeaders(h http.Header) {
@@ -1041,6 +1063,24 @@ func (p *EgressProxy) newMITMUpstreamTransport(sniHost, port string) *http.Trans
 	}
 }
 
+// newMITMUpstreamHTTP1Transport builds an HTTP/1.1-only transport for protocol
+// upgrades (such as WebSocket) because HTTP/2 does not support HTTP/1.1 Upgrade.
+func (p *EgressProxy) newMITMUpstreamHTTP1Transport(sniHost, port string) *http.Transport {
+	return &http.Transport{
+		TLSClientConfig: &tls.Config{
+			ServerName: sniHost,
+			RootCAs:    p.upstreamRootCAs,
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"http/1.1"},
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return p.dialUpstream(ctx, sniHost, port)
+		},
+		ForceAttemptHTTP2: false,
+		TLSNextProto:      make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+	}
+}
+
 func (p *EgressProxy) serveMITMTLS(clientConn net.Conn, sniHost, port string) {
 	leafCert, err := p.getMITMCert(sniHost)
 	if err != nil {
@@ -1088,6 +1128,7 @@ func (p *EgressProxy) serveMITMHTTP1(tlsConn *tls.Conn, upstreamTransport *http.
 			return
 		}
 
+		reqUpgrade := upgradeType(req.Header)
 		outReq, rej := p.prepareMITMRequest(req, sniHost, port)
 		if rej != nil {
 			_ = req.Body.Close()
@@ -1100,7 +1141,19 @@ func (p *EgressProxy) serveMITMHTTP1(tlsConn *tls.Conn, upstreamTransport *http.
 		outReq.Body = capture.wrapRequestBody(outReq.Body)
 
 		start := time.Now()
-		resp, err := upstreamTransport.RoundTrip(outReq)
+
+		rt := upstreamTransport
+		if reqUpgrade != "" {
+			// Preserve HTTP/1.1 Upgrade headers (e.g. WebSocket) and force an
+			// HTTP/1.1 upstream leg so net/http can return a 101 ReadWriteCloser.
+			outReq.Header.Set("Connection", "Upgrade")
+			outReq.Header.Set("Upgrade", reqUpgrade)
+			h1Transport := p.newMITMUpstreamHTTP1Transport(sniHost, port)
+			defer h1Transport.CloseIdleConnections()
+			rt = h1Transport
+		}
+
+		resp, err := rt.RoundTrip(outReq)
 		_ = req.Body.Close()
 		if err != nil {
 			_ = writeMITMErrorResponse(tlsConn, http.StatusBadGateway, fmt.Sprintf("502 Bad Gateway: %v\n", err))
@@ -1109,12 +1162,35 @@ func (p *EgressProxy) serveMITMHTTP1(tlsConn *tls.Conn, upstreamTransport *http.
 		capture.recordResponseHeaders(resp)
 		resp.Body = capture.wrapResponseBody(resp.Body)
 
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			// Defensive: upgrade requests normally take the streaming path above.
+			// If one still reaches a 101 here, relay it the same way.
+			if upstream, ok := resp.Body.(io.ReadWriteCloser); ok && writeUpgradeResponse(tlsConn, resp) == nil {
+				_ = resp.Body.Close()
+				relayBidirectional(br, tlsConn, upstream)
+				return
+			}
+			_ = resp.Body.Close()
+			return
+		}
+
 		// The upstream leg may have negotiated HTTP/2; always frame the reply as HTTP/1.1.
 		resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
+		bodyAllowed := respBodyAllowed(resp.StatusCode) && req.Method != http.MethodHead
+		// If an HTTP/1.1 response has unknown length without chunked framing (for
+		// example, an HTTP/2 SSE stream), Response.Write falls back to
+		// EOF-delimited framing on an internal clone without updating resp.Close.
+		// Promote it to chunked transfer encoding for HTTP/1.1 clients so the
+		// stream terminates with 0\r\n\r\n and preserves keep-alive.
+		if bodyAllowed && resp.ContentLength < 0 && !isChunkedTE(resp.TransferEncoding) && req.ProtoAtLeast(1, 1) {
+			resp.Header.Del("Content-Length")
+			resp.TransferEncoding = []string{"chunked"}
+		}
+		eofDelimited := bodyAllowed && resp.ContentLength < 0 && !isChunkedTE(resp.TransferEncoding)
 		writeErr := resp.Write(tlsConn)
 		_ = resp.Body.Close()
 		capture.finish(start)
-		if writeErr != nil || req.Close || resp.Close || !req.ProtoAtLeast(1, 1) {
+		if writeErr != nil || req.Close || resp.Close || eofDelimited || !req.ProtoAtLeast(1, 1) {
 			return
 		}
 	}
@@ -1171,8 +1247,9 @@ func (p *EgressProxy) relayStreamingHTTP1(br *bufio.Reader, clientConn net.Conn,
 }
 
 // prepareStreamingMITMRequest builds an upstream request for a streaming or upgrade
-// request. It preserves Upgrade/Connection/Sec-WebSocket-* headers and applies no
-// header ops, no placeholder exchange and no hop-by-hop stripping.
+// request. It preserves Upgrade/Connection/Sec-WebSocket-* headers, runs the
+// cpodref_ placeholder exchange (the handshake is a plain HTTP request) and
+// applies neither header ops nor hop-by-hop stripping.
 func (p *EgressProxy) prepareStreamingMITMRequest(req *http.Request, sniHost, port string) (*http.Request, *mitmReject) {
 	if req.Host == "" {
 		return nil, &mitmReject{http.StatusMisdirectedRequest, "421 Misdirected Request: missing Host header\n"}
@@ -1192,6 +1269,23 @@ func (p *EgressProxy) prepareStreamingMITMRequest(req *http.Request, sniHost, po
 			return nil, &mitmReject{http.StatusForbidden, "403 Forbidden: egress to Host is denied by network policy\n"}
 		}
 	}
+	// Placeholder exchange still runs on the handshake: it is a regular HTTP
+	// request and the secret must be swapped before the tunnel is established
+	// (frames sent afterwards cannot be rewritten). Header ops stay disabled so
+	// a replace/del rule cannot break the Upgrade handshake.
+	hdr := req.Header.Clone()
+	if hdr == nil {
+		hdr = make(http.Header)
+	}
+	exchangeHost := sniHost
+	if normalizeHost(req.Host) != sniHost {
+		exchangeHost = normalizeHost(req.Host)
+	}
+	newHeaders, err := p.replaceHeaderPlaceholders(req.Context(), hdr, exchangeHost)
+	if err != nil {
+		return nil, &mitmReject{http.StatusForbidden, fmt.Sprintf("403 Forbidden: %v\n", err)}
+	}
+
 	outURL := *req.URL
 	outURL.Scheme = "https"
 	outURL.Host = req.Host
@@ -1199,7 +1293,7 @@ func (p *EgressProxy) prepareStreamingMITMRequest(req *http.Request, sniHost, po
 	if err != nil {
 		return nil, &mitmReject{http.StatusInternalServerError, "500 Internal Server Error\n"}
 	}
-	outReq.Header = req.Header.Clone()
+	outReq.Header = newHeaders
 	outReq.Host = req.Host
 	outReq.ContentLength = req.ContentLength
 	return outReq, nil
@@ -1368,6 +1462,17 @@ func writeMITMErrorResponse(w io.Writer, statusCode int, body string) error {
 	resp.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	resp.Header.Set("Connection", "close")
 	return resp.Write(w)
+}
+
+func respBodyAllowed(status int) bool {
+	if status >= 100 && status <= 199 {
+		return false
+	}
+	return status != http.StatusNoContent && status != http.StatusNotModified
+}
+
+func isChunkedTE(te []string) bool {
+	return len(te) > 0 && strings.EqualFold(te[0], "chunked")
 }
 
 func (p *EgressProxy) getMITMCert(host string) (tls.Certificate, error) {

@@ -1,7 +1,7 @@
 # Fork release workflow
 
 This repository is a long-lived fork of `cubeplexai/cubepod`. It tracks upstream
-releases and carries a small set of fork-only changes on top (CEP-0032 egress
+releases and carries a small set of fork-only changes on top (CEP-0033 egress
 work, Kata guest DNS fixes, the `deploy/k8s/north` profile). Upstream's release
 process in [releasing.md](releasing.md) does not apply here; this page is the
 fork's process.

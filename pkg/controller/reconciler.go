@@ -43,7 +43,16 @@ const (
 	PVCLabelManagedByVolumes = "cubepod-volumes"
 	// ReasonWorkspaceVolumeLeaseLost is set on a PodBox that fails controller fencing before Pod startup.
 	ReasonWorkspaceVolumeLeaseLost = "WorkspaceVolumeLeaseLost"
+	// DefaultProvisioningTimeout bounds how long a PodBox may remain in Provisioning before failing.
+	DefaultProvisioningTimeout = 10 * time.Minute
 )
+
+func provisioningTimeoutExceeded(status *v1alpha1.PodBoxStatus, now time.Time) bool {
+	if status == nil || status.LastActivityAt == nil {
+		return false
+	}
+	return !now.Before(status.LastActivityAt.Add(DefaultProvisioningTimeout))
+}
 
 // ReconcilerOption configures a Reconciler instance.
 type ReconcilerOption func(*Reconciler)
@@ -2475,7 +2484,16 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 		}
 		reusingPod := !createdCold && !didResetRootFS && strings.TrimSpace(localStatus.PodName) != "" && strings.TrimSpace(localStatus.PodIP) != ""
 		if reusingPod && kc != nil {
-			phase, err := kc.GetPodPhase(ctx, ns, localStatus.PodName)
+			type podStatusGetter interface {
+				GetPodStatus(ctx context.Context, namespace, name string) (podIP string, phase string, err error)
+			}
+			var livePodIP, phase string
+			var err error
+			if getter, ok := kc.(podStatusGetter); ok {
+				livePodIP, phase, err = getter.GetPodStatus(ctx, ns, localStatus.PodName)
+			} else {
+				phase, err = kc.GetPodPhase(ctx, ns, localStatus.PodName)
+			}
 			if err != nil && !errors.Is(err, ErrPodNotFound) {
 				return nil, timings, fmt.Errorf("failed to inspect pod phase: %w", err)
 			}
@@ -2489,6 +2507,15 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 				}
 				localStatus.PodIP = ""
 				reusingPod = false
+			} else if livePodIP = strings.TrimSpace(livePodIP); livePodIP != "" && livePodIP != localStatus.PodIP {
+				if existingLease != "" && r.volumeNFS.LeaseClient != nil {
+					if bindErr := r.bindVolumeNFSLease(ctx, existingLease, livePodIP, sharedMounts, localStatus.PodName, name); bindErr != nil {
+						return nil, timings, bindErr
+					}
+				}
+				slog.Info("refreshed drifted PodIP while reusing running pod",
+					"name", name, "pod", localStatus.PodName, "oldPodIP", localStatus.PodIP, "newPodIP", livePodIP)
+				localStatus.PodIP = livePodIP
 			}
 		}
 		var nfsOpts VolumeNFSOptions
@@ -4126,7 +4153,8 @@ func (r *Reconciler) ReconcileProvisioning(ctx context.Context, now time.Time) [
 	hasCandidates := false
 	for name, status := range r.boxes {
 		spec := r.specs[name]
-		if status != nil && status.Phase == v1alpha1.PodBoxPhaseProvisioning && spec.DesiredState == v1alpha1.DesiredStateRunning {
+		if status != nil && status.Phase == v1alpha1.PodBoxPhaseProvisioning &&
+			(spec.DesiredState == v1alpha1.DesiredStateRunning || provisioningTimeoutExceeded(status, now)) {
 			hasCandidates = true
 			break
 		}
@@ -4163,12 +4191,20 @@ func (r *Reconciler) ReconcileProvisioning(ctx context.Context, now time.Time) [
 	}
 	var missingPodCandidates []missingPodCandidate
 	var readyPodCandidates []readyPodCandidate
+	var timedOutCandidates []string
 	var promoted []string
 
 	r.mu.RLock()
 	for name, status := range r.boxes {
 		spec := r.specs[name]
-		if status == nil || status.Phase != v1alpha1.PodBoxPhaseProvisioning || spec.DesiredState != v1alpha1.DesiredStateRunning {
+		if status == nil || status.Phase != v1alpha1.PodBoxPhaseProvisioning {
+			continue
+		}
+		if provisioningTimeoutExceeded(status, now) {
+			timedOutCandidates = append(timedOutCandidates, name)
+			continue
+		}
+		if spec.DesiredState != v1alpha1.DesiredStateRunning {
 			continue
 		}
 		if status.LastActivityAt != nil && status.LastActivityAt.After(listStartedAt) {
@@ -4267,8 +4303,351 @@ func (r *Reconciler) ReconcileProvisioning(ctx context.Context, now time.Time) [
 		}
 	}
 
+	for _, name := range timedOutCandidates {
+		unlockBox, locked := r.tryAcquireBoxLock(name)
+		if !locked {
+			continue
+		}
+		r.mu.RLock()
+		statusPtr, ok := r.boxes[name]
+		if !ok || statusPtr == nil || statusPtr.Phase != v1alpha1.PodBoxPhaseProvisioning || !provisioningTimeoutExceeded(statusPtr, now) {
+			r.mu.RUnlock()
+			unlockBox()
+			continue
+		}
+		spec := r.specs[name]
+		spec.Lifecycle.LeaseExpiresAt = nil
+		podName := statusPtr.PodName
+		statusWithFailed := *statusPtr
+		statusWithFailed.Phase = v1alpha1.PodBoxPhaseFailed
+		statusWithFailed.PodName = ""
+		statusWithFailed.PodIP = ""
+		statusWithFailed.Reason = "ProvisioningTimeout"
+		statusWithFailed.Message = "Sandbox remained in provisioning past timeout"
+		anns := r.podBoxAnnotationsLocked(name, "")
+		if anns != nil {
+			delete(anns, VolumeNFSLeaseAnnotation)
+		}
+		rv := r.boxResourceVersions[name]
+		r.mu.RUnlock()
+
+		if err := kc.UpsertPodBox(ctx, v1alpha1.PodBox{
+			APIVersion: "cubepod.io/v1alpha1",
+			Kind:       "PodBox",
+			Metadata: v1alpha1.ObjectMeta{
+				Name:            name,
+				Namespace:       ns,
+				ResourceVersion: rv,
+				Annotations:     anns,
+			},
+			Spec:   spec,
+			Status: statusWithFailed,
+		}); err != nil {
+			slog.Warn("failed to persist failed state for timed-out provisioning sandbox", "name", name, "err", err)
+			unlockBox()
+			continue
+		}
+
+		r.revokeVolumeNFSLease(ctx, name, "")
+		if podName != "" {
+			_ = kc.DeletePod(ctx, ns, podName)
+		}
+		_ = runParallel(
+			func() error {
+				if blockMount := spec.WorkspaceBlockMount(); blockMount != nil {
+					releaseWorkspaceBlockLeaseWithClient(ctx, kc, ns, name, blockMount.PVCName)
+				}
+				return nil
+			},
+			func() error {
+				deleteEgressSecretsWithClient(ctx, kc, ns, name)
+				return nil
+			},
+		)
+
+		r.mu.Lock()
+		r.boxes[name] = &statusWithFailed
+		r.specs[name] = spec
+		r.mu.Unlock()
+
+		r.recordPhaseTransition(ctx, name, v1alpha1.PodBoxPhaseProvisioning, statusWithFailed)
+		unlockBox()
+	}
+
 	slices.Sort(promoted)
 	return promoted
+}
+
+func candidateBoxNameFromPodLabels(pod PodManifest) string {
+	if pod.Labels == nil || pod.Labels["cubepod.io/claimed"] == "false" {
+		return ""
+	}
+	// Check warmpool claimed-by label first (warmpool pods keep their pool-warm-* name
+	// in pod.cubeplex.ai/box), then fall back to pod.cubeplex.ai/box.
+	if claimedBy := strings.TrimSpace(pod.Labels["cubepod.io/claimed-by"]); claimedBy != "" {
+		return claimedBy
+	}
+	return strings.TrimSpace(pod.Labels["pod.cubeplex.ai/box"])
+}
+
+func (r *Reconciler) findBoxForPodLocked(pod PodManifest) (string, bool) {
+	if pod.Name == "" {
+		return "", false
+	}
+	if pod.Labels != nil && pod.Labels["cubepod.io/claimed"] == "false" {
+		return "", false
+	}
+	if candidate := candidateBoxNameFromPodLabels(pod); candidate != "" {
+		if st := r.boxes[candidate]; st != nil && st.PodName == pod.Name {
+			return candidate, true
+		}
+		return "", false
+	}
+	// Only scan r.boxes when the pod carries no box/claimed-by label (legacy/unlabeled pods).
+	for name, st := range r.boxes {
+		if st != nil && st.PodName == pod.Name {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func (r *Reconciler) syncRunningBoxPodIP(ctx context.Context, name string, pod PodManifest, allowKubeHydrate bool) bool {
+	newIP := strings.TrimSpace(pod.PodIP)
+	if name == "" || pod.Name == "" || newIP == "" {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if !allowKubeHydrate {
+		r.mu.RLock()
+		statusPtr, ok := r.boxes[name]
+		spec := r.specs[name]
+		needsSync := ok && statusPtr != nil &&
+			statusPtr.Phase == v1alpha1.PodBoxPhaseRunning &&
+			spec.DesiredState == v1alpha1.DesiredStateRunning &&
+			statusPtr.PodName == pod.Name &&
+			statusPtr.PodIP != newIP
+		r.mu.RUnlock()
+		if !needsSync {
+			return false
+		}
+	}
+
+	unlockBox, locked := r.tryAcquireBoxLock(name)
+	if !locked {
+		return false
+	}
+	defer unlockBox()
+
+	r.mu.RLock()
+	kc := r.kubeClient
+	ns := r.namespace
+	statusPtr, ok := r.boxes[name]
+	spec := r.specs[name]
+	cachedLeaseID := r.volumeNFSLeases[name]
+	if cachedLeaseID == "" && r.boxAnnotations[name] != nil {
+		cachedLeaseID = r.boxAnnotations[name][VolumeNFSLeaseAnnotation]
+	}
+	hasVolumeNFSClient := r.volumeNFS.LeaseClient != nil
+	r.mu.RUnlock()
+
+	var (
+		oldIP        string
+		leaseID      string
+		sharedMounts []v1alpha1.VolumeMount
+		liveBox      *v1alpha1.PodBox
+	)
+
+	if kc != nil {
+		// Fetch the live PodBox so we never overwrite concurrent Gateway Spec/Phase/Annotation
+		// mutations and can update only the /status subresource.
+		fetched, err := kc.GetPodBox(ctx, ns, name)
+		if err != nil || fetched == nil {
+			return false
+		}
+		if fetched.Spec.DesiredState != v1alpha1.DesiredStateRunning ||
+			fetched.Status.Phase != v1alpha1.PodBoxPhaseRunning ||
+			fetched.Status.PodName != pod.Name ||
+			fetched.Status.PodIP == newIP {
+			return false
+		}
+		liveBox = fetched
+		oldIP = fetched.Status.PodIP
+		sharedMounts = fetched.Spec.SharedVolumeMounts()
+		leaseID = cachedLeaseID
+		if fetched.Metadata.Annotations != nil {
+			if annLease := fetched.Metadata.Annotations[VolumeNFSLeaseAnnotation]; annLease != "" {
+				leaseID = annLease
+			}
+		}
+	} else {
+		if !ok || statusPtr == nil ||
+			statusPtr.Phase != v1alpha1.PodBoxPhaseRunning ||
+			spec.DesiredState != v1alpha1.DesiredStateRunning ||
+			statusPtr.PodName != pod.Name ||
+			statusPtr.PodIP == newIP {
+			return false
+		}
+		oldIP = statusPtr.PodIP
+		sharedMounts = spec.SharedVolumeMounts()
+		leaseID = cachedLeaseID
+	}
+
+	if leaseID != "" && hasVolumeNFSClient {
+		if err := r.bindVolumeNFSLease(ctx, leaseID, newIP, sharedMounts, pod.Name, name); err != nil {
+			slog.Warn("failed to rebind volume NFS lease for drifted PodIP",
+				"name", name, "pod", pod.Name, "leaseID", leaseID, "oldPodIP", oldIP, "newPodIP", newIP, "err", err)
+			return false
+		}
+	}
+
+	if kc != nil && liveBox != nil {
+		statusBox := *liveBox
+		statusBox.Status.PodIP = newIP
+		type podBoxStatusUpdater interface {
+			UpdatePodBoxStatus(ctx context.Context, box v1alpha1.PodBox) error
+		}
+		var persistErr error
+		if updater, ok := kc.(podBoxStatusUpdater); ok {
+			persistErr = updater.UpdatePodBoxStatus(ctx, statusBox)
+		} else {
+			persistErr = kc.UpsertPodBox(ctx, statusBox)
+		}
+		if persistErr != nil {
+			slog.Warn("failed to persist drifted PodIP for running PodBox",
+				"name", name, "pod", pod.Name, "oldPodIP", oldIP, "newPodIP", newIP, "err", persistErr)
+			return false
+		}
+	}
+
+	r.mu.Lock()
+	if cur := r.boxes[name]; cur != nil {
+		// Re-check current in-memory entry to avoid clobbering concurrent SyncFromKube updates.
+		if cur.Phase == v1alpha1.PodBoxPhaseRunning && cur.PodName == pod.Name {
+			updated := *cur
+			updated.PodIP = newIP
+			r.boxes[name] = &updated
+		}
+	} else if liveBox != nil {
+		hydrated := liveBox.Status
+		hydrated.PodIP = newIP
+		r.boxes[name] = &hydrated
+		r.specs[name] = liveBox.Spec
+		if liveBox.Metadata.ResourceVersion != "" {
+			if r.boxResourceVersions == nil {
+				r.boxResourceVersions = make(map[string]string)
+			}
+			r.boxResourceVersions[name] = liveBox.Metadata.ResourceVersion
+		}
+		if liveBox.Metadata.Annotations != nil {
+			r.mergeBoxAnnotationsLocked(name, liveBox.Metadata.Annotations)
+			if img := liveBox.Metadata.Annotations["cubepod.io/resolved-image"]; img != "" {
+				r.resolvedImages[name] = img
+			}
+			if leaseFromBox := liveBox.Metadata.Annotations[VolumeNFSLeaseAnnotation]; leaseFromBox != "" {
+				if r.volumeNFSLeases == nil {
+					r.volumeNFSLeases = make(map[string]string)
+				}
+				r.volumeNFSLeases[name] = leaseFromBox
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	slog.Info("synced drifted PodIP for running PodBox",
+		"name", name, "pod", pod.Name, "oldPodIP", oldIP, "newPodIP", newIP)
+	return true
+}
+
+// SyncPodIP updates a Running PodBox's status.podIP (and any bound VolumeNFS lease)
+// when a Pod watch event observes a different non-empty PodIP for its backing Pod.
+func (r *Reconciler) SyncPodIP(ctx context.Context, pod PodManifest) bool {
+	if strings.TrimSpace(pod.PodIP) == "" || pod.Name == "" {
+		return false
+	}
+	if pod.Labels != nil && pod.Labels["cubepod.io/claimed"] == "false" {
+		return false
+	}
+	r.mu.RLock()
+	boxName, ok := r.findBoxForPodLocked(pod)
+	hasKube := r.kubeClient != nil
+	r.mu.RUnlock()
+	if ok {
+		return r.syncRunningBoxPodIP(ctx, boxName, pod, false)
+	}
+	// If the PodBox was recently created by Gateway before Controller's next SyncFromKube
+	// tick, hydrate via GetPodBox using the pod's box/claimed-by label.
+	if hasKube {
+		if candidate := candidateBoxNameFromPodLabels(pod); candidate != "" {
+			return r.syncRunningBoxPodIP(ctx, candidate, pod, true)
+		}
+	}
+	return false
+}
+
+// ReconcileRunningPodIPs performs a periodic resync pass over Running PodBoxes and
+// updates PodBox.status.podIP whenever the live backing Pod's IP has drifted.
+func (r *Reconciler) ReconcileRunningPodIPs(ctx context.Context) []string {
+	r.mu.RLock()
+	kc := r.kubeClient
+	ns := r.namespace
+	type candidate struct {
+		name    string
+		podName string
+		podIP   string
+	}
+	var candidates []candidate
+	for name, status := range r.boxes {
+		spec := r.specs[name]
+		if status != nil &&
+			status.Phase == v1alpha1.PodBoxPhaseRunning &&
+			spec.DesiredState == v1alpha1.DesiredStateRunning &&
+			status.PodName != "" {
+			candidates = append(candidates, candidate{
+				name:    name,
+				podName: status.PodName,
+				podIP:   status.PodIP,
+			})
+		}
+	}
+	r.mu.RUnlock()
+
+	if kc == nil || len(candidates) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	pods, err := kc.ListPods(ctx, ns, "app.kubernetes.io/name=cubepod")
+	if err != nil {
+		slog.Warn("failed to list pods while syncing running PodBox IPs", "err", err)
+		return nil
+	}
+	podsByName := make(map[string]PodManifest, len(pods))
+	for _, p := range pods {
+		podsByName[p.Name] = p
+	}
+
+	var updated []string
+	for _, cand := range candidates {
+		pod, ok := podsByName[cand.podName]
+		if !ok {
+			continue
+		}
+		if newIP := strings.TrimSpace(pod.PodIP); newIP == "" || newIP == cand.podIP {
+			continue
+		}
+		if r.syncRunningBoxPodIP(ctx, cand.name, pod, false) {
+			updated = append(updated, cand.name)
+		}
+	}
+
+	slices.Sort(updated)
+	return updated
 }
 
 // ActiveSandboxesCount returns the number of Running sandboxes.

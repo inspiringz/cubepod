@@ -485,3 +485,221 @@ func TestMITMH2StreamingResponseFlushesIncrementally(t *testing.T) {
 		})
 	}
 }
+
+func TestMITMHTTP1_WebSocketUpgrade(t *testing.T) {
+	// Origin advertises both h2 and http/1.1 (like CDNs such as speech.platform.bing.com).
+	// MITM must force HTTP/1.1 upstream for Upgrade requests, preserve Connection/Upgrade
+	// headers, swap cpodref_ placeholders, and splice the 101 stream bidirectionally.
+	var gotAuth atomic.Value
+	fx := newALPNFixture(t, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+			!strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth.Store(r.Header.Get("Authorization"))
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test-accept\r\n\r\n")
+		_ = rw.Flush()
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			return
+		}
+		_, _ = rw.WriteString("echo:" + line)
+		_ = rw.Flush()
+	}))
+
+	rawConn, err := tls.Dial("tcp", fx.listener.Addr().String(), &tls.Config{
+		ServerName: alpnHost,
+		RootCAs:    fx.mitmCA.CertPool(),
+		NextProtos: []string{"http/1.1"},
+		MinVersion: tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls dial MITM listener: %v", err)
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	reqText := fmt.Sprintf(
+		"GET /ws HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer %s\r\n\r\n",
+		alpnHost, fx.cpodref,
+	)
+	if _, err := rawConn.Write([]byte(reqText)); err != nil {
+		t.Fatalf("write upgrade request: %v", err)
+	}
+
+	br := bufio.NewReader(rawConn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read upgrade response: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols, got %d", resp.StatusCode)
+	}
+	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
+		t.Fatalf("expected Upgrade: websocket, got %q", resp.Header.Get("Upgrade"))
+	}
+	if resp.Header.Get("Sec-WebSocket-Accept") != "test-accept" {
+		t.Fatalf("expected Sec-WebSocket-Accept: test-accept, got %q", resp.Header.Get("Sec-WebSocket-Accept"))
+	}
+	if got, _ := gotAuth.Load().(string); got != "Bearer "+alpnCpodSecret {
+		t.Fatalf("expected secret swap on WS handshake, got %q", got)
+	}
+
+	if _, err := rawConn.Write([]byte("hello-ws\n")); err != nil {
+		t.Fatalf("write ws payload: %v", err)
+	}
+	echoed, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read echoed ws payload: %v", err)
+	}
+	if echoed != "echo:hello-ws\n" {
+		t.Fatalf("unexpected echoed payload %q", echoed)
+	}
+}
+
+func TestMITMHTTP1StreamingFromH2Origin(t *testing.T) {
+	for _, mode := range []string{"transparent", "connect"} {
+		t.Run(mode, func(t *testing.T) {
+			release := make(chan struct{})
+			fx := newALPNFixture(t, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/empty" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				if r.Method == http.MethodHead {
+					return
+				}
+				_, _ = io.WriteString(w, "data: one\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				_, _ = io.WriteString(w, "data: two\n\n")
+			}))
+
+			var tr *http.Transport
+			if mode == "connect" {
+				proxyURL, _ := url.Parse(fx.proxySrv.URL)
+				tr = &http.Transport{
+					Proxy:             http.ProxyURL(proxyURL),
+					ForceAttemptHTTP2: false,
+					TLSNextProto:      make(map[string]func(string, *tls.Conn) http.RoundTripper),
+					TLSClientConfig: &tls.Config{
+						RootCAs:    fx.mitmCA.CertPool(),
+						NextProtos: []string{"http/1.1"},
+					},
+				}
+			} else {
+				tr = &http.Transport{
+					ForceAttemptHTTP2: false,
+					TLSNextProto:      make(map[string]func(string, *tls.Conn) http.RoundTripper),
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", fx.listener.Addr().String())
+					},
+					TLSClientConfig: &tls.Config{
+						ServerName: alpnHost,
+						RootCAs:    fx.mitmCA.CertPool(),
+						NextProtos: []string{"http/1.1"},
+					},
+				}
+			}
+			client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+
+			req, _ := http.NewRequest(http.MethodGet, "https://"+alpnHost+"/events", nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("SSE request failed: %v", err)
+			}
+			if resp.ProtoMajor != 1 || resp.ProtoMinor != 1 {
+				_ = resp.Body.Close()
+				t.Fatalf("expected HTTP/1.1, got %s", resp.Proto)
+			}
+			if len(resp.TransferEncoding) != 1 || resp.TransferEncoding[0] != "chunked" {
+				_ = resp.Body.Close()
+				t.Fatalf("expected chunked Transfer-Encoding, got %v", resp.TransferEncoding)
+			}
+
+			first := make(chan string, 1)
+			go func() {
+				buf := make([]byte, len("data: one\n\n"))
+				_, _ = io.ReadFull(resp.Body, buf)
+				first <- string(buf)
+			}()
+			select {
+			case got := <-first:
+				if got != "data: one\n\n" {
+					close(release)
+					_ = resp.Body.Close()
+					t.Fatalf("unexpected first event %q", got)
+				}
+			case <-time.After(3 * time.Second):
+				close(release)
+				_ = resp.Body.Close()
+				t.Fatalf("first chunk was buffered until upstream closed the body")
+			}
+
+			close(release)
+			done := make(chan struct{})
+			var rest []byte
+			var readErr error
+			go func() {
+				rest, readErr = io.ReadAll(resp.Body)
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				_ = resp.Body.Close()
+				t.Fatalf("HTTP/1.1 client hung waiting for EOF after upstream closed SSE stream")
+			}
+			_ = resp.Body.Close()
+			if readErr != nil {
+				t.Fatalf("ReadAll error: %v", readErr)
+			}
+			if string(rest) != "data: two\n\n" {
+				t.Fatalf("unexpected remainder %q", rest)
+			}
+
+			// Keep-alive connection must remain usable for subsequent requests,
+			// and 204/HEAD must not be chunked.
+			emptyResp, err := client.Get("https://" + alpnHost + "/empty")
+			if err != nil {
+				t.Fatalf("204 request failed: %v", err)
+			}
+			_ = emptyResp.Body.Close()
+			if emptyResp.StatusCode != http.StatusNoContent {
+				t.Fatalf("expected 204, got %d", emptyResp.StatusCode)
+			}
+			if len(emptyResp.TransferEncoding) != 0 {
+				t.Fatalf("204 should not have Transfer-Encoding, got %v", emptyResp.TransferEncoding)
+			}
+
+			headResp, err := client.Head("https://" + alpnHost + "/events")
+			if err != nil {
+				t.Fatalf("HEAD request failed: %v", err)
+			}
+			_ = headResp.Body.Close()
+			if headResp.StatusCode != http.StatusOK {
+				t.Fatalf("expected 200 on HEAD, got %d", headResp.StatusCode)
+			}
+			if len(headResp.TransferEncoding) != 0 {
+				t.Fatalf("HEAD should not have Transfer-Encoding, got %v", headResp.TransferEncoding)
+			}
+		})
+	}
+}

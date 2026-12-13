@@ -496,7 +496,7 @@ func (s *Server) resolveSandboxSecretsAndNetwork(apiKey, sandboxID string, req *
 	return policy, extraEnv, nil
 }
 
-// validateNetworkPolicyAudit validates the CEP-0032 audit, proxy bypass and header op
+// validateNetworkPolicyAudit validates the CEP-0033 audit, proxy bypass and header op
 // fields on a resolved policy. It runs after E2B rules have been compiled so the
 // operator-supplied values are checked as they will be persisted.
 func validateNetworkPolicyAudit(policy *v1alpha1.NetworkPolicySpec) error {

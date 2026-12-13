@@ -71,6 +71,6 @@ featureGates:
 
 volumes:
   # Official E2B volumes need an RWX PVC; local-path is RWO only. Not needed for
-  # the CEP-0032 egress tests.
+  # the CEP-0033 egress tests.
   enabled: false
   rwxStorageClassName: ""
