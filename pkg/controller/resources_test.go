@@ -161,3 +161,41 @@ func TestReconciler_PodBoxResourcesOverrideAndClampRequests(t *testing.T) {
 		t.Fatalf("expected box-small requests clamped to 500m / 512Mi, got %+v", smallRes)
 	}
 }
+
+// TestReconciler_RootfsSizeWinsOverDiskSizeMB guards the fork storage wiring:
+// an explicit storage.rootfsSize (Helm storage.rootfsSize or a per-template
+// value) must not be overwritten by the legacy E2B diskSizeMB placeholder that
+// seeded templates still carry.
+func TestReconciler_RootfsSizeWinsOverDiskSizeMB(t *testing.T) {
+	ctx := context.Background()
+	memKube := controller.NewMemoryKubeClient()
+
+	r := controller.NewReconciler(
+		controller.WithKubeClient(memKube),
+		controller.WithDefaultVolumeSizes("3Gi", "5Gi"),
+		controller.WithE2BTemplateAPI(false),
+	)
+	r.RegisterTemplate("sized-tpl", v1alpha1.PodTemplateSpec{
+		Image:      "ubuntu:24.04",
+		DiskSizeMB: 10240,
+		Storage: v1alpha1.StorageSpec{
+			RootfsSize:    "3Gi",
+			WorkspaceSize: "5Gi",
+		},
+	})
+
+	if _, err := r.Reconcile(ctx, "box-sized", v1alpha1.PodBoxSpec{
+		TemplateRef:      "sized-tpl",
+		DesiredState:     v1alpha1.DesiredStateRunning,
+		RootfsGeneration: 1,
+	}); err != nil {
+		t.Fatalf("Reconcile(box-sized) failed: %v", err)
+	}
+	pvc, ok := memKube.GetPVC("cubepod-workloads", "box-sized-rootfs-pvc")
+	if !ok {
+		t.Fatal("expected rootfs pvc to exist")
+	}
+	if pvc.Size != "3Gi" {
+		t.Fatalf("expected rootfs 3Gi, got %s", pvc.Size)
+	}
+}

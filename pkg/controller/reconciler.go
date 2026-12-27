@@ -1053,10 +1053,15 @@ func applyResolvedTemplateResources(
 	} else if tpl.Resources.MemoryLimit == "" && resolved != nil && resolved.MemoryMB > 0 {
 		tpl.Resources.MemoryLimit = fmt.Sprintf("%dMi", resolved.MemoryMB)
 	}
-	if tpl.DiskSizeMB > 0 {
-		tpl.Storage.RootfsSize = fmt.Sprintf("%dMi", tpl.DiskSizeMB)
-	} else if tpl.Storage.RootfsSize == "" && resolved != nil && resolved.DiskSizeMB > 0 {
-		tpl.Storage.RootfsSize = fmt.Sprintf("%dMi", resolved.DiskSizeMB)
+	// An explicit storage.rootfsSize wins over the E2B numeric diskSizeMB
+	// field: seeded templates carry the legacy 10240 placeholder, and the
+	// Helm storage.rootfsSize / per-template storage settings must be honored.
+	if tpl.Storage.RootfsSize == "" {
+		if tpl.DiskSizeMB > 0 {
+			tpl.Storage.RootfsSize = fmt.Sprintf("%dMi", tpl.DiskSizeMB)
+		} else if resolved != nil && resolved.DiskSizeMB > 0 {
+			tpl.Storage.RootfsSize = fmt.Sprintf("%dMi", resolved.DiskSizeMB)
+		}
 	}
 	if override != nil {
 		if v := strings.TrimSpace(override.CPURequest); v != "" {
