@@ -1,0 +1,45 @@
+name: Cleanup GHCR dev images
+
+# One-off maintenance: deletes stale `main-*` container image versions so the
+# fork's GHCR packages only keep released tags plus the main build a test
+# cluster currently runs. Trigger manually with the tags to keep.
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: 'Comma-separated image tags to keep (e.g. main-1a0bc4b,v0.8.1-fork.5,v0.8.7-fork.1)'
+        required: true
+        type: string
+
+permissions:
+  packages: write
+
+jobs:
+  cleanup:
+    name: Delete stale main-* image versions
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - name: Delete versions
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra KEEP <<< "${{ inputs.keep }}"
+          for pkg in cubepod-podd cubepod-controller cubepod-gateway cubepod-egress cubepod-sandbox cubepod-desktop; do
+            versions=$(gh api "/users/${OWNER}/packages/container/${pkg}/versions" --paginate)
+            for id in $(echo "$versions" | jq -r '.[] | select((.metadata.container.tags // []) | length > 0) | select([(.metadata.container.tags // [])[]] | any(startswith("main-"))) | .id'); do
+              tags=$(echo "$versions" | jq -r --argjson id "$id" '.[] | select(.id == $id) | (.metadata.container.tags // []) | join(",")')
+              keep=false
+              for k in "${KEEP[@]}"; do
+                [[ ",$tags," == *",$k,"* ]] && keep=true
+              done
+              if $keep; then
+                echo "keep ${pkg} ${tags}"
+                continue
+              fi
+              gh api -X DELETE "/users/${OWNER}/packages/container/${pkg}/versions/${id}"
+              echo "deleted ${pkg} ${tags} (${id})"
+            done
+          done
