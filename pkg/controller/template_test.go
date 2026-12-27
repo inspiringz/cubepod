@@ -2303,3 +2303,347 @@ func TestPodTemplate_SubresourceStatusPersistenceAndBuildStart(t *testing.T) {
 		t.Fatalf("stored PodTemplate status clobbered after tag mutations: err=%v stored=%+v", err, stored)
 	}
 }
+
+func TestEnsureSeededTemplates_UnpinsLegacyDefaultPoddImageAndPreservesCustom(t *testing.T) {
+	ctx := context.Background()
+	kc := controller.NewMemoryKubeClient()
+
+	// Pre-populate a legacy seeded template pinned to an older tag of the default repo,
+	// plus a custom template pinned to a different repository.
+	if err := kc.CreatePodTemplate(ctx, v1alpha1.PodTemplate{
+		Metadata: v1alpha1.ObjectMeta{Name: "cubeplex-ubuntu24-desktop", Namespace: "cubepod-workloads"},
+		Spec: v1alpha1.PodTemplateSpec{
+			Image:     "ghcr.io/cubeplexai/cubeplex-sandbox:v0.10.0",
+			PoddImage: "ghcr.io/cubeplexai/cubepod-podd:v0.8.3",
+		},
+		Status: v1alpha1.PodTemplateStatus{
+			TemplateID:  "tpl_cubeplex-ubuntu24-desktop",
+			BuildStatus: v1alpha1.BuildStatusReady,
+			ReadyImage:  "ghcr.io/cubeplexai/cubeplex-sandbox:v0.10.0",
+		},
+	}); err != nil {
+		t.Fatalf("seed legacy template failed: %v", err)
+	}
+	if err := kc.CreatePodTemplate(ctx, v1alpha1.PodTemplate{
+		Metadata: v1alpha1.ObjectMeta{Name: "custom-podd-tpl", Namespace: "cubepod-workloads"},
+		Spec: v1alpha1.PodTemplateSpec{
+			Image:     "ubuntu:24.04",
+			PoddImage: "custom.registry:5000/my-podd:dev",
+		},
+		Status: v1alpha1.PodTemplateStatus{
+			TemplateID:  "tpl_custom-podd-tpl",
+			BuildStatus: v1alpha1.BuildStatusReady,
+			ReadyImage:  "ubuntu:24.04",
+		},
+	}); err != nil {
+		t.Fatalf("seed custom template failed: %v", err)
+	}
+
+	r := controller.NewReconciler(
+		controller.WithKubeClient(kc),
+		controller.WithNamespace("cubepod-workloads"),
+		controller.WithE2BTemplateAPI(true),
+		controller.WithPoddInjectorImage("ghcr.io/cubeplexai/cubepod-podd:v0.8.4"),
+	)
+	if err := r.EnsureSeededTemplates(ctx); err != nil {
+		t.Fatalf("EnsureSeededTemplates failed: %v", err)
+	}
+
+	// Legacy same-repo pin must be cleared in Kube and resolve dynamically to v0.8.4.
+	storedSeeded, err := kc.GetPodTemplate(ctx, "cubepod-workloads", "cubeplex-ubuntu24-desktop")
+	if err != nil {
+		t.Fatalf("GetPodTemplate failed: %v", err)
+	}
+	if storedSeeded.Spec.PoddImage != "" {
+		t.Fatalf("expected legacy same-repo PoddImage to be cleared, got %q", storedSeeded.Spec.PoddImage)
+	}
+	resolvedSeeded, err := r.ResolveTemplate("cubeplex-ubuntu24-desktop")
+	if err != nil {
+		t.Fatalf("ResolveTemplate(cubeplex-ubuntu24-desktop) failed: %v", err)
+	}
+	if resolvedSeeded.TemplateSpec.PoddImage != "ghcr.io/cubeplexai/cubepod-podd:v0.8.4" {
+		t.Fatalf("expected resolved PoddImage v0.8.4, got %q", resolvedSeeded.TemplateSpec.PoddImage)
+	}
+
+	// Newly seeded templates (e.g. debian-12) must leave Spec.PoddImage empty in Kube.
+	storedDebian, err := kc.GetPodTemplate(ctx, "cubepod-workloads", "debian-12")
+	if err != nil {
+		t.Fatalf("GetPodTemplate(debian-12) failed: %v", err)
+	}
+	if storedDebian.Spec.PoddImage != "" {
+		t.Fatalf("expected newly seeded debian-12 Spec.PoddImage to be empty, got %q", storedDebian.Spec.PoddImage)
+	}
+
+	// Newly created API templates must also leave Spec.PoddImage empty in Kube.
+	created, err := r.CreateTemplate(ctx, controller.CreateTemplateRequest{Name: "api-tpl"}, "")
+	if err != nil {
+		t.Fatalf("CreateTemplate failed: %v", err)
+	}
+	storedCreated, ok := r.GetPodTemplate(created.TemplateID)
+	if !ok {
+		t.Fatalf("GetPodTemplate(%s) not found", created.TemplateID)
+	}
+	if storedCreated.Spec.PoddImage != "" {
+		t.Fatalf("expected API-created template Spec.PoddImage to be empty, got %q", storedCreated.Spec.PoddImage)
+	}
+
+	// Custom different-repo PoddImage override must be preserved.
+	storedCustom, err := kc.GetPodTemplate(ctx, "cubepod-workloads", "custom-podd-tpl")
+	if err != nil {
+		t.Fatalf("GetPodTemplate(custom-podd-tpl) failed: %v", err)
+	}
+	if storedCustom.Spec.PoddImage != "custom.registry:5000/my-podd:dev" {
+		t.Fatalf("expected custom PoddImage preserved, got %q", storedCustom.Spec.PoddImage)
+	}
+	resolvedCustom, err := r.ResolveTemplate("custom-podd-tpl")
+	if err != nil {
+		t.Fatalf("ResolveTemplate(custom-podd-tpl) failed: %v", err)
+	}
+	if resolvedCustom.TemplateSpec.PoddImage != "custom.registry:5000/my-podd:dev" {
+		t.Fatalf("expected resolved custom PoddImage preserved, got %q", resolvedCustom.TemplateSpec.PoddImage)
+	}
+}
+
+func TestReconcile_RefreshImageOnResetRootfs(t *testing.T) {
+	ctx := context.Background()
+	kc := controller.NewMemoryKubeClient()
+	r := controller.NewReconciler(
+		controller.WithE2BTemplateAPI(true),
+		controller.WithTemplateBuildEnabled(true),
+		controller.WithTemplateRegistry("registry.local:5000"),
+		controller.WithTemplateRepoPrefix("cubepod-templates"),
+		controller.WithKubeClient(kc),
+		controller.WithNamespace("cubepod-workloads"),
+	)
+
+	// 1. Create and build template v1.
+	resp1, err := r.CreateTemplate(ctx, controller.CreateTemplateRequest{Name: "refresh-app"}, "")
+	if err != nil {
+		t.Fatalf("CreateTemplate v1 failed: %v", err)
+	}
+	if err := r.StartBuild(ctx, resp1.TemplateID, resp1.BuildID, controller.StartBuildRequest{
+		FromImage: "alpine:3.19",
+	}); err != nil {
+		t.Fatalf("StartBuild v1 failed: %v", err)
+	}
+	v1Image := "alpine:3.19"
+
+	// 2. Provision sandbox pinned to v1.
+	spec := v1alpha1.PodBoxSpec{
+		TemplateRef:      resp1.TemplateID,
+		DesiredState:     v1alpha1.DesiredStateRunning,
+		RootfsGeneration: 1,
+	}
+	st1, err := r.Reconcile(ctx, "box-refresh", spec)
+	if err != nil {
+		t.Fatalf("initial Reconcile failed: %v", err)
+	}
+	if got := r.ResolvedImage("box-refresh"); got != v1Image {
+		t.Fatalf("expected initial resolved image %q, got %q", v1Image, got)
+	}
+	workspacePVC := st1.WorkspacePVCName
+
+	// 3. Rebuild template to v2.
+	resp2, err := r.CreateTemplate(ctx, controller.CreateTemplateRequest{Name: "refresh-app"}, "")
+	if err != nil {
+		t.Fatalf("CreateTemplate v2 failed: %v", err)
+	}
+	if err := r.StartBuild(ctx, resp2.TemplateID, resp2.BuildID, controller.StartBuildRequest{
+		FromImage: "alpine:3.20",
+	}); err != nil {
+		t.Fatalf("StartBuild v2 failed: %v", err)
+	}
+	v2Image := "alpine:3.20"
+	if v1Image == v2Image {
+		t.Fatalf("expected distinct v1 and v2 images, both=%q", v1Image)
+	}
+
+	// 4. Reset RootFS WITHOUT WithRefreshImage (default false) -> must stay pinned to v1.
+	spec.RootfsGeneration = 2
+	st2, err := r.Reconcile(ctx, "box-refresh", spec)
+	if err != nil {
+		t.Fatalf("Reconcile default reset failed: %v", err)
+	}
+	if st2.ObservedRootfsGen != 2 || st2.WorkspacePVCName != workspacePVC {
+		t.Fatalf("unexpected status after default reset: %+v", st2)
+	}
+	boxAfterDefault, _ := kc.GetPodBox(ctx, "cubepod-workloads", "box-refresh")
+	if got := boxAfterDefault.Metadata.Annotations["cubepod.io/resolved-image"]; got != v1Image {
+		t.Fatalf("expected default reset-rootfs to keep pinned image %q, got %q", v1Image, got)
+	}
+	podAfterDefault := kc.Pods["cubepod-workloads/box-refresh"]
+	if len(podAfterDefault.Containers) == 0 || podAfterDefault.Containers[0].Image != v1Image {
+		t.Fatalf("expected pod image to remain %q, got %+v", v1Image, podAfterDefault.Containers)
+	}
+
+	// 5. Reset RootFS WITH WithRefreshImage(true) -> must clear pin, resolve v2, update annotation & pod, emit event.
+	spec.RootfsGeneration = 3
+	st3, err := r.Reconcile(ctx, "box-refresh", spec, controller.WithRefreshImage(true))
+	if err != nil {
+		t.Fatalf("Reconcile refresh_image=true failed: %v", err)
+	}
+	if st3.ObservedRootfsGen != 3 || st3.WorkspacePVCName != workspacePVC {
+		t.Fatalf("unexpected status after refresh reset: %+v", st3)
+	}
+	if got := r.ResolvedImage("box-refresh"); got != v2Image {
+		t.Fatalf("expected in-memory resolved image %q, got %q", v2Image, got)
+	}
+	boxAfterRefresh, _ := kc.GetPodBox(ctx, "cubepod-workloads", "box-refresh")
+	if got := boxAfterRefresh.Metadata.Annotations["cubepod.io/resolved-image"]; got != v2Image {
+		t.Fatalf("expected PodBox annotation cubepod.io/resolved-image=%q, got %q", v2Image, got)
+	}
+	podAfterRefresh := kc.Pods["cubepod-workloads/box-refresh"]
+	if len(podAfterRefresh.Containers) == 0 || podAfterRefresh.Containers[0].Image != v2Image {
+		t.Fatalf("expected refreshed pod image %q, got %+v", v2Image, podAfterRefresh.Containers)
+	}
+	foundEvent := false
+	for _, ev := range kc.Events {
+		if ev.InvolvedObject.Name == "box-refresh" && ev.Reason == controller.PodBoxEventReasonImageRefreshed {
+			foundEvent = true
+			if !strings.Contains(ev.Message, v1Image) || !strings.Contains(ev.Message, v2Image) {
+				t.Fatalf("expected ImageRefreshed event message to mention old and new image, got %q", ev.Message)
+			}
+		}
+	}
+	if !foundEvent {
+		t.Fatalf("expected PodBox Event with reason %q, got events: %+v", controller.PodBoxEventReasonImageRefreshed, kc.Events)
+	}
+
+	// 6. When template is updated out-of-band in KubeClient (e.g. another replica), refresh_image=true syncs it.
+	v3Image := "registry.local:5000/cubepod-templates/refresh-app:v3-oob"
+	tplInKube, err := kc.GetPodTemplate(ctx, "cubepod-workloads", "refresh-app")
+	if err != nil {
+		t.Fatalf("GetPodTemplate failed: %v", err)
+	}
+	tplInKube.Status.ReadyImage = v3Image
+	if err := kc.UpdatePodTemplateStatus(ctx, *tplInKube); err != nil {
+		t.Fatalf("UpdatePodTemplateStatus v3 failed: %v", err)
+	}
+	spec.RootfsGeneration = 4
+	if _, err := r.Reconcile(ctx, "box-refresh", spec, controller.WithRefreshImage(true)); err != nil {
+		t.Fatalf("Reconcile oob refresh failed: %v", err)
+	}
+	if got := r.ResolvedImage("box-refresh"); got != v3Image {
+		t.Fatalf("expected oob refreshed image %q, got %q", v3Image, got)
+	}
+
+	// 7. When template is deleted or not ready, refresh_image=true must fail and preserve old state!
+	if err := r.DeleteTemplate(ctx, resp1.TemplateID, true); err != nil {
+		t.Fatalf("DeleteTemplate force failed: %v", err)
+	}
+	spec.RootfsGeneration = 5
+	if _, err := r.Reconcile(ctx, "box-refresh", spec, controller.WithRefreshImage(true)); !errors.Is(err, controller.ErrTemplateNotFound) {
+		t.Fatalf("expected ErrTemplateNotFound when template is deleted, got %v", err)
+	}
+	if got := r.ResolvedImage("box-refresh"); got != v3Image {
+		t.Fatalf("expected old resolved image %q preserved after failed refresh, got %q", v3Image, got)
+	}
+	boxAfterErr, _ := kc.GetPodBox(ctx, "cubepod-workloads", "box-refresh")
+	if boxAfterErr.Metadata.Annotations["cubepod.io/resolved-image"] != v3Image || boxAfterErr.Status.ObservedRootfsGen != 4 {
+		t.Fatalf("expected PodBox state preserved after failed refresh, got gen=%d img=%q",
+			boxAfterErr.Status.ObservedRootfsGen, boxAfterErr.Metadata.Annotations["cubepod.io/resolved-image"])
+	}
+
+	// 8. Hardcoded OCI image tag TemplateRef: refresh_image=true keeps the same tag without error.
+	ociSpec := v1alpha1.PodBoxSpec{
+		TemplateRef:      "ghcr.io/example/pinned:1.2.3",
+		DesiredState:     v1alpha1.DesiredStateRunning,
+		RootfsGeneration: 1,
+	}
+	if _, err := r.Reconcile(ctx, "box-oci", ociSpec); err != nil {
+		t.Fatalf("Reconcile box-oci failed: %v", err)
+	}
+	ociSpec.RootfsGeneration = 2
+	if _, err := r.Reconcile(ctx, "box-oci", ociSpec, controller.WithRefreshImage(true)); err != nil {
+		t.Fatalf("Reconcile box-oci refresh failed: %v", err)
+	}
+	if got := r.ResolvedImage("box-oci"); got != "ghcr.io/example/pinned:1.2.3" {
+		t.Fatalf("expected OCI image unchanged, got %q", got)
+	}
+}
+
+type syncDuringEnsurePodKubeClient struct {
+	*controller.MemoryKubeClient
+	onEnsurePod func(ctx context.Context)
+}
+
+func (c *syncDuringEnsurePodKubeClient) EnsurePod(ctx context.Context, pod controller.PodManifest) (string, error) {
+	if c.onEnsurePod != nil {
+		c.onEnsurePod(ctx)
+	}
+	return c.MemoryKubeClient.EnsurePod(ctx, pod)
+}
+
+func TestReconcile_RefreshImagePersistsAcrossConcurrentSyncFromKube(t *testing.T) {
+	ctx := context.Background()
+	mem := controller.NewMemoryKubeClient()
+	kc := &syncDuringEnsurePodKubeClient{MemoryKubeClient: mem}
+	r := controller.NewReconciler(
+		controller.WithE2BTemplateAPI(true),
+		controller.WithTemplateBuildEnabled(true),
+		controller.WithKubeClient(kc),
+		controller.WithNamespace("cubepod-workloads"),
+	)
+
+	// 1. Create and build template v1 -> provision sandbox pinned to v1.
+	resp1, err := r.CreateTemplate(ctx, controller.CreateTemplateRequest{Name: "sync-race-app"}, "")
+	if err != nil {
+		t.Fatalf("CreateTemplate v1 failed: %v", err)
+	}
+	if err := r.StartBuild(ctx, resp1.TemplateID, resp1.BuildID, controller.StartBuildRequest{
+		FromImage: "alpine:3.19",
+	}); err != nil {
+		t.Fatalf("StartBuild v1 failed: %v", err)
+	}
+	spec := v1alpha1.PodBoxSpec{
+		TemplateRef:      resp1.TemplateID,
+		DesiredState:     v1alpha1.DesiredStateRunning,
+		RootfsGeneration: 1,
+	}
+	if _, err := r.Reconcile(ctx, "box-sync-race", spec); err != nil {
+		t.Fatalf("initial Reconcile failed: %v", err)
+	}
+
+	// 2. Rebuild template to v2.
+	resp2, err := r.CreateTemplate(ctx, controller.CreateTemplateRequest{Name: "sync-race-app"}, "")
+	if err != nil {
+		t.Fatalf("CreateTemplate v2 failed: %v", err)
+	}
+	if err := r.StartBuild(ctx, resp2.TemplateID, resp2.BuildID, controller.StartBuildRequest{
+		FromImage: "alpine:3.20",
+	}); err != nil {
+		t.Fatalf("StartBuild v2 failed: %v", err)
+	}
+
+	// 3. Simulate a concurrent SyncFromKube running while EnsurePod is waiting for the new Pod
+	//    (before Reconcile calls UpsertPodBox). SyncFromKube reads the old v1 annotation from K8s.
+	syncCalled := false
+	kc.onEnsurePod = func(ctx context.Context) {
+		if !syncCalled {
+			syncCalled = true
+			if _, syncErr := r.SyncFromKube(ctx); syncErr != nil {
+				t.Errorf("concurrent SyncFromKube failed: %v", syncErr)
+			}
+		}
+	}
+
+	spec.RootfsGeneration = 2
+	if _, err := r.Reconcile(ctx, "box-sync-race", spec, controller.WithRefreshImage(true)); err != nil {
+		t.Fatalf("Reconcile with refresh_image=true failed: %v", err)
+	}
+	if !syncCalled {
+		t.Fatalf("expected SyncFromKube hook to fire during EnsurePod")
+	}
+
+	// Both the persisted PodBox annotation and in-memory resolved image must be v2.
+	box, err := mem.GetPodBox(ctx, "cubepod-workloads", "box-sync-race")
+	if err != nil {
+		t.Fatalf("GetPodBox failed: %v", err)
+	}
+	if got := box.Metadata.Annotations["cubepod.io/resolved-image"]; got != "alpine:3.20" {
+		t.Fatalf("expected persisted PodBox annotation cubepod.io/resolved-image=alpine:3.20 after concurrent SyncFromKube, got %q", got)
+	}
+	if got := r.ResolvedImage("box-sync-race"); got != "alpine:3.20" {
+		t.Fatalf("expected in-memory ResolvedImage=alpine:3.20, got %q", got)
+	}
+}

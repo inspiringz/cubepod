@@ -39,6 +39,7 @@ type createSandboxReq struct {
 	NetworkPolicy *v1alpha1.NetworkPolicySpec `json:"networkPolicy,omitempty"`
 	Extension     struct {
 		VolumeKey      string                      `json:"volumeKey,omitempty"`
+		Resource       *sandboxResourceReq         `json:"resource,omitempty"`
 		NetworkPolicy  *v1alpha1.NetworkPolicySpec `json:"networkPolicy,omitempty"`
 		SecretBindings []struct {
 			EnvName        string   `json:"envName"`
@@ -49,6 +50,41 @@ type createSandboxReq struct {
 			AllowedHeaders []string `json:"allowedHeaders"`
 		} `json:"secretBindings,omitempty"`
 	} `json:"extension,omitempty"`
+}
+
+// sandboxResourceReq carries per-sandbox CPU and memory overrides in extension.resource.
+type sandboxResourceReq struct {
+	CPU           string `json:"cpu,omitempty"`
+	Memory        string `json:"memory,omitempty"`
+	CPURequest    string `json:"cpuRequest,omitempty"`
+	MemoryRequest string `json:"memoryRequest,omitempty"`
+}
+
+func cloneResourceRequirements(r *v1alpha1.ResourceRequirements) *v1alpha1.ResourceRequirements {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	return &cp
+}
+
+func parseSandboxResourceReq(req *sandboxResourceReq) (*v1alpha1.ResourceRequirements, error) {
+	if req == nil {
+		return nil, nil
+	}
+	res := &v1alpha1.ResourceRequirements{
+		CPURequest:    strings.TrimSpace(req.CPURequest),
+		CPULimit:      strings.TrimSpace(req.CPU),
+		MemoryRequest: strings.TrimSpace(req.MemoryRequest),
+		MemoryLimit:   strings.TrimSpace(req.Memory),
+	}
+	if res.CPURequest == "" && res.CPULimit == "" && res.MemoryRequest == "" && res.MemoryLimit == "" {
+		return nil, nil
+	}
+	if err := v1alpha1.ValidateResourceRequirements(res); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // sandboxVolumeMountReq is the official SandboxVolumeMount wire object.
@@ -249,6 +285,7 @@ func cloneSandboxRecord(rec *SandboxRecord) *SandboxRecord {
 	}
 	cp := *rec
 	cp.NetworkPolicy = cloneNetworkPolicy(rec.NetworkPolicy)
+	cp.Resources = cloneResourceRequirements(rec.Resources)
 	if rec.Metadata != nil {
 		cp.Metadata = make(map[string]string, len(rec.Metadata))
 		for k, v := range rec.Metadata {
@@ -501,6 +538,9 @@ func (s *Server) reconcileCachedSandboxWithPodBox(sandboxID string, box v1alpha1
 	if box.Spec.NetworkPolicy != nil && rec.NetworkPolicy == nil {
 		rec.NetworkPolicy = cloneNetworkPolicy(box.Spec.NetworkPolicy)
 	}
+	if box.Spec.Resources != nil && rec.Resources == nil {
+		rec.Resources = cloneResourceRequirements(box.Spec.Resources)
+	}
 	if box.Status.ObservedRootfsGen > 0 {
 		rec.RootfsGeneration = box.Status.ObservedRootfsGen
 	}
@@ -645,6 +685,17 @@ func (s *Server) resolveSandbox(ctx context.Context, sandboxID string) (*Sandbox
 		initialLifecycle = events.EventKilled
 	}
 
+	hydratedCPU := 2
+	hydratedMem := 2048
+	if box.Spec.Resources != nil {
+		if c := v1alpha1.CPUCountFromLimit(box.Spec.Resources.CPULimit); c > 0 {
+			hydratedCPU = int(c)
+		}
+		if m := v1alpha1.MemoryMBFromLimit(box.Spec.Resources.MemoryLimit); m > 0 {
+			hydratedMem = int(m)
+		}
+	}
+
 	reconstructed := &SandboxRecord{
 		SandboxID:                 sandboxID,
 		TemplateID:                templateID,
@@ -652,8 +703,8 @@ func (s *Server) resolveSandbox(ctx context.Context, sandboxID string) (*Sandbox
 		EnvdVersion:               "1.1.0",
 		StartedAt:                 createdAt,
 		EndAt:                     createdAt.Add(time.Duration(timeoutSecs) * time.Second),
-		CPUCount:                  2,
-		MemoryMB:                  2048,
+		CPUCount:                  hydratedCPU,
+		MemoryMB:                  hydratedMem,
 		DiskSizeMB:                10240,
 		State:                     string(box.Status.Phase),
 		Reason:                    box.Status.Reason,
@@ -662,6 +713,7 @@ func (s *Server) resolveSandbox(ctx context.Context, sandboxID string) (*Sandbox
 		RootfsGeneration:          rootfsGen,
 		VolumeKey:                 volumeKey,
 		NetworkPolicy:             cloneNetworkPolicy(box.Spec.NetworkPolicy),
+		Resources:                 cloneResourceRequirements(box.Spec.Resources),
 		Metadata:                  metadata,
 		CreatedAt:                 createdAt,
 		LastActivityAt:            &now,
@@ -846,6 +898,20 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	reqResources, resErr := parseSandboxResourceReq(req.Extension.Resource)
+	if resErr != nil {
+		writeError(w, http.StatusBadRequest, resErr.Error())
+		return
+	}
+	if reqResources != nil {
+		if c := v1alpha1.CPUCountFromLimit(reqResources.CPULimit); c > 0 {
+			cpuCount = int(c)
+		}
+		if m := v1alpha1.MemoryMBFromLimit(reqResources.MemoryLimit); m > 0 {
+			memoryMB = int(m)
+		}
+	}
+
 	netPolicy := cloneNetworkPolicy(req.Extension.NetworkPolicy)
 	if netPolicy == nil {
 		netPolicy = cloneNetworkPolicy(req.NetworkPolicy)
@@ -882,21 +948,21 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 		VolumeKey:        volumeKey,
 		VolumeMounts:     s.plannedToPodBoxMounts(plannedMounts),
 		NetworkPolicy:    cloneNetworkPolicy(netPolicy),
+		Resources:        cloneResourceRequirements(reqResources),
 	}
 
-	// Persistent volume mounts or per-sandbox network/secret policies must be
-	// present on the pod at create time, so a pre-warmed standby cannot be claimed.
-	// A template-level policy also disables claim: warm pods are provisioned
-	// without a policy and a mismatch would leave the sidecar with the wrong
-	// policy.json.
-	if len(plannedMounts) > 0 || netPolicy != nil || templateNetPolicy != nil {
+	// Persistent volume mounts, per-sandbox resource overrides, or custom network/secret
+	// policies must be present on the pod at create time, so a pre-warmed standby cannot be
+	// claimed. A template-level policy also disables claim: warm pods are provisioned
+	// without a policy and a mismatch would leave the sidecar with the wrong policy.json.
+	if len(plannedMounts) > 0 || netPolicy != nil || templateNetPolicy != nil || reqResources != nil {
 		spec.WarmPoolRef = ""
 	}
 
 	// Automatic WarmPool Claim: skip when deterministic VolumeKey, volume mounts,
-	// or custom network/secret policies are requested.
+	// custom resource overrides, or custom network/secret policies are requested.
 	warmLookupStart := time.Now()
-	if spec.WarmPoolRef == "" && volumeKey == "" && len(plannedMounts) == 0 && netPolicy == nil && templateNetPolicy == nil {
+	if spec.WarmPoolRef == "" && volumeKey == "" && len(plannedMounts) == 0 && netPolicy == nil && templateNetPolicy == nil && reqResources == nil {
 		warmPoolName := s.reconciler.FindAvailableWarmPool(req.TemplateID)
 		if warmPoolName == "" {
 			// Run a lightweight warmpool sync to discover any newly added standby pods before falling back to cold start
@@ -1044,6 +1110,7 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 		RootfsGeneration:          status.ObservedRootfsGen,
 		VolumeKey:                 volumeKey,
 		NetworkPolicy:             cloneNetworkPolicy(netPolicy),
+		Resources:                 cloneResourceRequirements(reqResources),
 		Metadata:                  req.Metadata,
 		CreatedAt:                 now,
 		LastActivityAt:            &now,
@@ -1210,6 +1277,7 @@ func (s *Server) handlePauseSandbox(w http.ResponseWriter, r *http.Request) {
 	rootfsGen := rec.RootfsGeneration
 	volumeKey := rec.VolumeKey
 	netPolicy := cloneNetworkPolicy(rec.NetworkPolicy)
+	resources := cloneResourceRequirements(rec.Resources)
 	rec.explicitlyPaused = true
 	s.mu.Unlock()
 
@@ -1232,6 +1300,7 @@ func (s *Server) handlePauseSandbox(w http.ResponseWriter, r *http.Request) {
 		RootfsGeneration: rootfsGen,
 		VolumeKey:        volumeKey,
 		NetworkPolicy:    netPolicy,
+		Resources:        resources,
 	}, id)
 	status, err := s.reconciler.Reconcile(r.Context(), id, spec)
 	if err != nil {
@@ -1312,6 +1381,7 @@ func (s *Server) handleConnectSandbox(w http.ResponseWriter, r *http.Request) {
 		RootfsGeneration: recCopy.RootfsGeneration,
 		VolumeKey:        recCopy.VolumeKey,
 		NetworkPolicy:    cloneNetworkPolicy(recCopy.NetworkPolicy),
+		Resources:        cloneResourceRequirements(recCopy.Resources),
 	}, id)
 	reconcileStart := time.Now()
 	status, recTimings, err := s.reconciler.ReconcileWithTimings(r.Context(), id, spec)
@@ -1563,8 +1633,23 @@ func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(wireRec)
 }
 
+type resetRootfsReq struct {
+	RefreshImage      bool `json:"refresh_image,omitempty"`
+	RefreshImageCamel bool `json:"refreshImage,omitempty"`
+}
+
 func (s *Server) handleResetRootfs(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("sandboxID")
+
+	var req resetRootfsReq
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+	}
+	refreshImage := req.RefreshImage || req.RefreshImageCamel
+
 	unlock := s.acquireSandboxLock(id)
 	defer unlock()
 
@@ -1591,9 +1676,18 @@ func (s *Server) handleResetRootfs(w http.ResponseWriter, r *http.Request) {
 		RootfsGeneration: recCopy.RootfsGeneration,
 		VolumeKey:        recCopy.VolumeKey,
 		NetworkPolicy:    cloneNetworkPolicy(recCopy.NetworkPolicy),
+		Resources:        cloneResourceRequirements(recCopy.Resources),
 	}, id)
-	status, err := s.reconciler.Reconcile(r.Context(), id, spec)
+	status, err := s.reconciler.Reconcile(r.Context(), id, spec, controller.WithRefreshImage(refreshImage))
 	if err != nil {
+		if errors.Is(err, controller.ErrTemplateNotFound) {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if errors.Is(err, controller.ErrTemplateNotReady) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1609,7 +1703,11 @@ func (s *Server) handleResetRootfs(w http.ResponseWriter, r *http.Request) {
 		recCopy.PoddURL = formatPoddURL(status.PodIP, recCopy.EnvdPort)
 		_ = waitForPoddReady(r.Context(), recCopy.PoddURL, 30*time.Second)
 	}
-	if err := s.startRuntimeSandbox(r.Context(), recCopy, "", nil); err != nil {
+	runtimeImage := ""
+	if refreshImage {
+		runtimeImage = s.reconciler.ResolvedImage(id)
+	}
+	if err := s.startRuntimeSandbox(r.Context(), recCopy, runtimeImage, nil); err != nil {
 		s.mu.Lock()
 		rec.RootfsGeneration = recCopy.RootfsGeneration
 		rec.State = string(status.Phase)
@@ -1635,9 +1733,13 @@ func (s *Server) handleResetRootfs(w http.ResponseWriter, r *http.Request) {
 	wireRec := cloneSandboxRecord(rec)
 	s.mu.Unlock()
 
-	s.emitSandboxEvent(wireRec.OwnerTenantHash, events.EventUpdated, wireRec, &events.EventData{
+	eventData := &events.EventData{
 		Reason: "RootfsReset",
-	})
+	}
+	if refreshImage {
+		eventData.ResolvedImage = s.reconciler.ResolvedImage(id)
+	}
+	s.emitSandboxEvent(wireRec.OwnerTenantHash, events.EventUpdated, wireRec, eventData)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(wireRec)
 }
@@ -1665,6 +1767,7 @@ func (s *Server) handleForkSandbox(w http.ResponseWriter, r *http.Request) {
 		RootfsGeneration: 1,
 		ForkFrom:         &v1alpha1.ForkSource{PodBoxName: parentID},
 		NetworkPolicy:    cloneNetworkPolicy(parentCopy.NetworkPolicy),
+		Resources:        cloneResourceRequirements(parentCopy.Resources),
 	}, parentID)
 	if len(spec.VolumeMounts) == 0 && s.reconciler != nil && s.reconciler.KubeClient() != nil {
 		if parentBox, getErr := s.reconciler.KubeClient().GetPodBox(r.Context(), s.reconciler.Namespace(), parentID); getErr == nil && parentBox != nil && len(parentBox.Spec.VolumeMounts) > 0 {
@@ -1730,6 +1833,7 @@ func (s *Server) handleForkSandbox(w http.ResponseWriter, r *http.Request) {
 		EnvdPort:                  49983,
 		RootfsGeneration:          status.ObservedRootfsGen,
 		NetworkPolicy:             cloneNetworkPolicy(parentCopy.NetworkPolicy),
+		Resources:                 cloneResourceRequirements(parentCopy.Resources),
 		CreatedAt:                 now,
 		LastActivityAt:            &now,
 		TimeoutSeconds:            parentCopy.TimeoutSeconds,
@@ -1902,6 +2006,7 @@ func (s *Server) ensureRunning(ctx context.Context, rec *SandboxRecord) error {
 			RootfsGeneration: recCopy.RootfsGeneration,
 			VolumeKey:        recCopy.VolumeKey,
 			NetworkPolicy:    cloneNetworkPolicy(recCopy.NetworkPolicy),
+			Resources:        cloneResourceRequirements(recCopy.Resources),
 		}, recCopy.SandboxID)
 		reconcileStart := time.Now()
 		status, recTimings, err := s.reconciler.ReconcileWithTimings(ctx, recCopy.SandboxID, spec)

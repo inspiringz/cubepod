@@ -418,8 +418,29 @@ func createPodTemplateWithStatus(ctx context.Context, kc KubeClient, ns string, 
 	return nil
 }
 
+// imageRepository strips any @digest and :tag suffix from a container image
+// reference while preserving registry ports (e.g. "localhost:5000/repo:v1" -> "localhost:5000/repo").
+func imageRepository(ref string) string {
+	s := strings.TrimSpace(ref)
+	if idx := strings.Index(s, "@"); idx >= 0 {
+		s = s[:idx]
+	}
+	lastSlash := strings.LastIndex(s, "/")
+	if colon := strings.LastIndex(s, ":"); colon > lastSlash {
+		s = s[:colon]
+	}
+	return s
+}
+
+func sameImageRepository(a, b string) bool {
+	ra := imageRepository(a)
+	rb := imageRepository(b)
+	return ra != "" && ra == rb
+}
+
 // EnsureSeededTemplates ensures the three default PodTemplates are present if absent.
-// It indexes them and does not overwrite existing objects.
+// It indexes them and does not overwrite existing objects, except to clear legacy
+// default poddImage pins from the same repository so upgrades take effect.
 func (r *Reconciler) EnsureSeededTemplates(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -431,9 +452,17 @@ func (r *Reconciler) EnsureSeededTemplates(ctx context.Context) error {
 		}
 		for _, tpl := range list {
 			cp := tpl
+			if cp.Spec.PoddImage != "" && r.poddInjectorImage != "" && sameImageRepository(cp.Spec.PoddImage, r.poddInjectorImage) {
+				cp.Spec.PoddImage = ""
+				if err := r.kubeClient.UpdatePodTemplate(ctx, cp); err == nil {
+					if fresh, gerr := r.kubeClient.GetPodTemplate(ctx, r.namespace, cp.Metadata.Name); gerr == nil && fresh != nil {
+						cp.Metadata.ResourceVersion = fresh.Metadata.ResourceVersion
+					}
+				}
+			}
 			r.templateObjects[tpl.Metadata.Name] = &cp
 			_ = r.indexTemplateLocked(&cp)
-			r.templates[tpl.Metadata.Name] = tpl.Spec
+			r.templates[tpl.Metadata.Name] = cp.Spec
 		}
 	}
 
@@ -567,9 +596,11 @@ func (r *Reconciler) resolveTemplateLocked(templateID string) (*ResolvedTemplate
 		}
 
 		tpl, ok := r.templates[effectiveID]
+		fromRegistered := ok
 		if !ok {
 			if obj, exists := r.templateObjects[effectiveID]; exists {
 				tpl = obj.Spec
+				fromRegistered = true
 			} else {
 				tpl = r.defaultTemplate(effectiveID)
 			}
@@ -583,11 +614,16 @@ func (r *Reconciler) resolveTemplateLocked(templateID string) (*ResolvedTemplate
 			img = "ubuntu:24.04"
 		}
 
+		cpu, mem, disk := int32(2), int32(2048), int32(10240)
+		if fromRegistered {
+			cpu, mem, disk = resolveTemplateResourceView(tpl)
+		}
+
 		return &ResolvedTemplate{
 			Image:         img,
-			CPUCount:      2,
-			MemoryMB:      2048,
-			DiskSizeMB:    10240,
+			CPUCount:      cpu,
+			MemoryMB:      mem,
+			DiskSizeMB:    disk,
 			StartCmd:      tpl.StartCmd,
 			ReadyCmd:      tpl.ReadyCmd,
 			RunAsUser:     tpl.RunAsUser,
@@ -621,18 +657,7 @@ func (r *Reconciler) resolveTemplateLocked(templateID string) (*ResolvedTemplate
 				return nil, fmt.Errorf("%w: %s", ErrTemplateNotReady, target)
 			}
 
-			cpu := obj.Spec.CPUCount
-			if cpu <= 0 {
-				cpu = 2
-			}
-			mem := obj.Spec.MemoryMB
-			if mem <= 0 {
-				mem = 2048
-			}
-			disk := obj.Spec.DiskSizeMB
-			if disk <= 0 {
-				disk = 10240
-			}
+			cpu, mem, disk := resolveTemplateResourceView(obj.Spec)
 
 			tplSpec := obj.Spec
 			if tplSpec.RuntimeClassName == "" && r.runtimeClassSet {
@@ -674,11 +699,12 @@ func (r *Reconciler) resolveTemplateLocked(templateID string) (*ResolvedTemplate
 			if img == "" {
 				img = obj.Spec.Image
 			}
+			cpu, mem, disk := resolveTemplateResourceView(obj.Spec)
 			return &ResolvedTemplate{
 				Image:         img,
-				CPUCount:      2,
-				MemoryMB:      2048,
-				DiskSizeMB:    10240,
+				CPUCount:      cpu,
+				MemoryMB:      mem,
+				DiskSizeMB:    disk,
 				StartCmd:      obj.Spec.StartCmd,
 				ReadyCmd:      obj.Spec.ReadyCmd,
 				RunAsUser:     obj.Spec.RunAsUser,
@@ -707,6 +733,36 @@ func (r *Reconciler) resolveTemplateLocked(templateID string) (*ResolvedTemplate
 
 	// 5. Otherwise 404 template not found
 	return nil, fmt.Errorf("%w: %s", ErrTemplateNotFound, target)
+}
+
+// resolveTemplateResourceView computes the E2B numeric resource view (cpuCount, memoryMB,
+// diskSizeMB) from a PodTemplateSpec. Explicit E2B numeric fields take precedence; when unset,
+// it derives values from spec.resources / spec.storage before falling back to defaults.
+func resolveTemplateResourceView(spec v1alpha1.PodTemplateSpec) (cpu, mem, disk int32) {
+	cpu = spec.CPUCount
+	if cpu <= 0 {
+		cpu = v1alpha1.CPUCountFromLimit(spec.Resources.CPULimit)
+	}
+	if cpu <= 0 {
+		cpu = 2
+	}
+
+	mem = spec.MemoryMB
+	if mem <= 0 {
+		mem = v1alpha1.MemoryMBFromLimit(spec.Resources.MemoryLimit)
+	}
+	if mem <= 0 {
+		mem = 2048
+	}
+
+	disk = spec.DiskSizeMB
+	if disk <= 0 {
+		disk = v1alpha1.MemoryMBFromLimit(spec.Storage.RootfsSize)
+	}
+	if disk <= 0 {
+		disk = 10240
+	}
+	return cpu, mem, disk
 }
 
 // TemplateBuildMetricsSnapshot holds Prometheus-ready counters and duration histogram buckets.
@@ -1102,7 +1158,6 @@ func (r *Reconciler) CreateTemplate(ctx context.Context, req CreateTemplateReque
 		Spec: v1alpha1.PodTemplateSpec{
 			RuntimeClassName: r.defaultRuntimeClass,
 			Image:            "cubepod.io/unbuilt:waiting",
-			PoddImage:        r.poddInjectorImage,
 			Names:            names,
 			CPUCount:         cpu,
 			MemoryMB:         mem,

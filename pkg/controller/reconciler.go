@@ -1032,6 +1032,49 @@ func (r *Reconciler) applyTemplateDefaults(tpl *v1alpha1.PodTemplateSpec) {
 	}
 }
 
+// applyResolvedTemplateResources reconciles E2B numeric template fields, explicit Kubernetes
+// ResourceRequirements on the PodTemplate, and optional per-sandbox PodBoxSpec.Resources
+// overrides without letting unset E2B defaults clobber explicit template limits.
+func applyResolvedTemplateResources(
+	tpl *v1alpha1.PodTemplateSpec,
+	resolved *ResolvedTemplate,
+	override *v1alpha1.ResourceRequirements,
+) {
+	if tpl == nil {
+		return
+	}
+	if tpl.CPUCount > 0 {
+		tpl.Resources.CPULimit = fmt.Sprintf("%d", tpl.CPUCount)
+	} else if tpl.Resources.CPULimit == "" && resolved != nil && resolved.CPUCount > 0 {
+		tpl.Resources.CPULimit = fmt.Sprintf("%d", resolved.CPUCount)
+	}
+	if tpl.MemoryMB > 0 {
+		tpl.Resources.MemoryLimit = fmt.Sprintf("%dMi", tpl.MemoryMB)
+	} else if tpl.Resources.MemoryLimit == "" && resolved != nil && resolved.MemoryMB > 0 {
+		tpl.Resources.MemoryLimit = fmt.Sprintf("%dMi", resolved.MemoryMB)
+	}
+	if tpl.DiskSizeMB > 0 {
+		tpl.Storage.RootfsSize = fmt.Sprintf("%dMi", tpl.DiskSizeMB)
+	} else if tpl.Storage.RootfsSize == "" && resolved != nil && resolved.DiskSizeMB > 0 {
+		tpl.Storage.RootfsSize = fmt.Sprintf("%dMi", resolved.DiskSizeMB)
+	}
+	if override != nil {
+		if v := strings.TrimSpace(override.CPURequest); v != "" {
+			tpl.Resources.CPURequest = v
+		}
+		if v := strings.TrimSpace(override.CPULimit); v != "" {
+			tpl.Resources.CPULimit = v
+		}
+		if v := strings.TrimSpace(override.MemoryRequest); v != "" {
+			tpl.Resources.MemoryRequest = v
+		}
+		if v := strings.TrimSpace(override.MemoryLimit); v != "" {
+			tpl.Resources.MemoryLimit = v
+		}
+	}
+	v1alpha1.ClampResourceRequests(&tpl.Resources)
+}
+
 func (r *Reconciler) defaultTemplate(templateID string) v1alpha1.PodTemplateSpec {
 	img := templateID
 	if img == "" {
@@ -1274,12 +1317,7 @@ func (r *Reconciler) ReconcileWarmPool(ctx context.Context, poolName string, spe
 			tpl.RunAsUser = resolved.RunAsUser
 			tpl.RunAsGroup = resolved.RunAsGroup
 			tpl.RunAsUsername = resolved.RunAsUsername
-			if resolved.CPUCount > 0 {
-				tpl.Resources.CPULimit = fmt.Sprintf("%d", resolved.CPUCount)
-			}
-			if resolved.MemoryMB > 0 {
-				tpl.Resources.MemoryLimit = fmt.Sprintf("%dMi", resolved.MemoryMB)
-			}
+			applyResolvedTemplateResources(&tpl, resolved, nil)
 		} else {
 			var ok bool
 			tpl, ok = r.templates[spec.TemplateRef]
@@ -1869,17 +1907,56 @@ func (r *Reconciler) GetWarmPoolStatus(poolName string) (*v1alpha1.PodWarmPoolSt
 
 const egressCertRotationMargin = 1 * time.Hour
 
+// ReconcileCallOption configures per-invocation behavior of Reconcile / ReconcileWithTimings.
+type ReconcileCallOption func(*reconcileCallOptions)
+
+type reconcileCallOptions struct {
+	refreshImage bool
+}
+
+// WithRefreshImage controls whether Reconcile clears the pinned resolved image for an
+// existing PodBox and re-resolves it from spec.TemplateRef. Defaults to false, preserving
+// existing image pinning semantics.
+func WithRefreshImage(refresh bool) ReconcileCallOption {
+	return func(o *reconcileCallOptions) {
+		o.refreshImage = refresh
+	}
+}
+
+// ResolvedImage returns the currently pinned resolved image for a PodBox, if known.
+func (r *Reconciler) ResolvedImage(name string) string {
+	if name == "" {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if img := r.resolvedImages[name]; img != "" {
+		return img
+	}
+	if anns := r.boxAnnotations[name]; anns != nil {
+		return anns["cubepod.io/resolved-image"]
+	}
+	return ""
+}
+
 // Reconcile drives a PodBox towards its DesiredState (Running or Paused),
 // preserving both RootFS Upper PVC and Workspace PVC across pause/resume cycles,
 // claiming from PodWarmPool if configured, and supporting CoW Fork cloning.
-func (r *Reconciler) Reconcile(ctx context.Context, name string, spec v1alpha1.PodBoxSpec) (*v1alpha1.PodBoxStatus, error) {
-	st, _, err := r.ReconcileWithTimings(ctx, name, spec)
+func (r *Reconciler) Reconcile(ctx context.Context, name string, spec v1alpha1.PodBoxSpec, opts ...ReconcileCallOption) (*v1alpha1.PodBoxStatus, error) {
+	st, _, err := r.ReconcileWithTimings(ctx, name, spec, opts...)
 	return st, err
 }
 
 // ReconcileWithTimings executes Reconcile without holding the global reconciler lock across
 // Kubernetes network I/O and returns phase-level latency timings for observability.
-func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec v1alpha1.PodBoxSpec) (*v1alpha1.PodBoxStatus, ReconcilePhaseTimings, error) {
+func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec v1alpha1.PodBoxSpec, opts ...ReconcileCallOption) (*v1alpha1.PodBoxStatus, ReconcilePhaseTimings, error) {
+	var callOpts reconcileCallOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&callOpts)
+		}
+	}
+
 	totalStart := time.Now()
 	var timings ReconcilePhaseTimings
 
@@ -1888,6 +1965,10 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	if callOpts.refreshImage {
+		_ = r.SyncTemplatesFromKube(ctx)
 	}
 
 	now := time.Now().UTC()
@@ -1927,9 +2008,25 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 		r.mu.Unlock()
 		return nil, timings, err
 	}
+	if callOpts.refreshImage && resolved.Image == "" {
+		r.mu.Unlock()
+		return nil, timings, fmt.Errorf("%w: %s", ErrTemplateNotReady, spec.TemplateRef)
+	}
+	previousResolvedImage := r.resolvedImages[name]
+	if previousResolvedImage == "" && r.boxAnnotations[name] != nil {
+		previousResolvedImage = r.boxAnnotations[name]["cubepod.io/resolved-image"]
+	}
 	effectiveImage := resolved.Image
 	if exists {
-		if pinned := r.resolvedImages[name]; pinned != "" {
+		if callOpts.refreshImage {
+			delete(r.resolvedImages, name)
+			if r.boxAnnotations[name] != nil {
+				delete(r.boxAnnotations[name], "cubepod.io/resolved-image")
+			}
+			if effectiveImage != "" {
+				r.resolvedImages[name] = effectiveImage
+			}
+		} else if pinned := r.resolvedImages[name]; pinned != "" {
 			effectiveImage = pinned
 		}
 	} else if effectiveImage != "" {
@@ -1971,8 +2068,18 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 				r.boxResourceVersions[name] = existingRV
 			}
 			if existingBox.Metadata.Annotations != nil {
+				if previousResolvedImage == "" {
+					previousResolvedImage = existingBox.Metadata.Annotations["cubepod.io/resolved-image"]
+				}
 				r.mergeBoxAnnotationsLocked(name, existingBox.Metadata.Annotations)
-				if pinned := existingBox.Metadata.Annotations["cubepod.io/resolved-image"]; pinned != "" && r.resolvedImages[name] == "" {
+				if callOpts.refreshImage {
+					if r.boxAnnotations[name] != nil {
+						delete(r.boxAnnotations[name], "cubepod.io/resolved-image")
+						if effectiveImage != "" {
+							r.boxAnnotations[name]["cubepod.io/resolved-image"] = effectiveImage
+						}
+					}
+				} else if pinned := existingBox.Metadata.Annotations["cubepod.io/resolved-image"]; pinned != "" && r.resolvedImages[name] == "" {
 					r.resolvedImages[name] = pinned
 					effectiveImage = pinned
 				}
@@ -1991,12 +2098,7 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 	tpl.RunAsUser = resolved.RunAsUser
 	tpl.RunAsGroup = resolved.RunAsGroup
 	tpl.RunAsUsername = resolved.RunAsUsername
-	if resolved.CPUCount > 0 {
-		tpl.Resources.CPULimit = fmt.Sprintf("%d", resolved.CPUCount)
-	}
-	if resolved.MemoryMB > 0 {
-		tpl.Resources.MemoryLimit = fmt.Sprintf("%dMi", resolved.MemoryMB)
-	}
+	applyResolvedTemplateResources(&tpl, resolved, spec.Resources)
 	r.applyTemplateDefaults(&tpl)
 
 	createdCold := false
@@ -2006,7 +2108,7 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 
 	opName := "reconcile"
 	if !exists {
-		if spec.WarmPoolRef != "" && spec.ForkFrom == nil && spec.VolumeKey == "" && len(spec.VolumeMounts) == 0 && spec.NetworkPolicy == nil {
+		if spec.WarmPoolRef != "" && spec.ForkFrom == nil && spec.VolumeKey == "" && len(spec.VolumeMounts) == 0 && spec.NetworkPolicy == nil && spec.Resources == nil {
 			opName = "warm_claim"
 		} else {
 			opName = "cold_start"
@@ -2636,6 +2738,9 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 	r.mu.Lock()
 	r.boxes[name] = &cp
 	r.specs[name] = spec
+	if effectiveImage != "" {
+		r.resolvedImages[name] = effectiveImage
+	}
 	anns := r.podBoxAnnotationsLocked(name, effectiveImage)
 	if anns != nil {
 		r.boxAnnotations[name] = maps.Clone(anns)
@@ -2660,12 +2765,37 @@ func (r *Reconciler) ReconcileWithTimings(ctx context.Context, name string, spec
 	_ = runParallel(
 		func() error {
 			if kc != nil {
-				_ = kc.UpsertPodBox(ctx, box)
+				if upsertErr := kc.UpsertPodBox(ctx, box); upsertErr != nil {
+					slog.Warn("failed to persist PodBox after Reconcile",
+						"podBox", name,
+						"err", upsertErr,
+					)
+				}
 			}
 			return nil
 		},
 		func() error {
 			r.recordPhaseTransition(ctx, name, prevPhase, cp)
+			if callOpts.refreshImage && exists {
+				changed := previousResolvedImage != effectiveImage
+				slog.Info("refreshed sandbox resolved image",
+					"podBox", name,
+					"templateRef", spec.TemplateRef,
+					"oldImage", previousResolvedImage,
+					"newImage", effectiveImage,
+					"changed", changed,
+					"rootfsGeneration", spec.RootfsGeneration,
+				)
+				var msg string
+				if previousResolvedImage != "" && changed {
+					msg = fmt.Sprintf("Refreshed resolved image from %s to %s (template %s, rootfsGeneration %d)",
+						previousResolvedImage, effectiveImage, spec.TemplateRef, spec.RootfsGeneration)
+				} else {
+					msg = fmt.Sprintf("Refreshed resolved image: %s (unchanged, template %s, rootfsGeneration %d)",
+						effectiveImage, spec.TemplateRef, spec.RootfsGeneration)
+				}
+				r.recordPodBoxEvent(ctx, name, PodBoxEventReasonImageRefreshed, KubeEventTypeNormal, msg, now)
+			}
 			return nil
 		},
 	)
@@ -2710,6 +2840,9 @@ func (r *Reconciler) persistFailedTransition(
 	r.mu.Lock()
 	r.boxes[name] = &cpErr
 	r.specs[name] = spec
+	if effectiveImage != "" {
+		r.resolvedImages[name] = effectiveImage
+	}
 	annsErr := r.podBoxAnnotationsLocked(name, effectiveImage)
 	if annsErr != nil {
 		r.boxAnnotations[name] = maps.Clone(annsErr)

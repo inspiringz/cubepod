@@ -23,6 +23,7 @@ import {
   ListSandboxEventsOptions,
   PanelEndpoint,
   RequestOptions,
+  ResetRootfsOptions,
   RunCodeOptions,
   RunCommandOptions,
   SandboxInfo,
@@ -94,7 +95,7 @@ export class Sandbox {
   pause(options?: RequestOptions): Promise<SandboxInfo>;
   setTimeout(timeoutSeconds: number, options?: RequestOptions): Promise<SandboxInfo>;
   acquireLease(leaseSeconds?: number, options?: RequestOptions): Promise<SandboxInfo>;
-  resetRootfs(options?: RequestOptions): Promise<SandboxInfo>;
+  resetRootfs(options?: ResetRootfsOptions): Promise<SandboxInfo>;
   fork(forkOptions?: ForkSandboxOptions, options?: RequestOptions): Promise<Sandbox>;
   kill(deleteOptions?: DeleteSandboxOptions, options?: RequestOptions): Promise<void>;
   getHost(port: number, options?: RequestOptions): Promise<string>;

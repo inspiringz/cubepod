@@ -3,7 +3,7 @@ title: Kubernetes 与 Helm 部署
 description: 使用 Helm Chart 在 Kubernetes 集群中部署 CubePod Operator、Gateway、Egress 代理、CRDs 及可选的无特权 BuildKit 构建服务。
 ---
 
-在 Kubernetes 环境中，CubePod 通过位于 `deploy/helm/cubepod/` 的 Helm Chart（`cubepod`，`version: 0.8.4`，`appVersion: "0.8.4"`）进行统一打包交付，涵盖 `PodBox`、`PodTemplate`、`PodWarmPool`、`SandboxWebhook` 四类 CRD、RBAC 权限、工作负载命名空间、Control Plane Gateway、Kubernetes Controller 以及可选的无特权 BuildKit 模板构建流水线。
+在 Kubernetes 环境中，CubePod 通过位于 `deploy/helm/cubepod/` 的 Helm Chart（`cubepod`，`version: 0.8.7`，`appVersion: "0.8.7"`）进行统一打包交付，涵盖 `PodBox`、`PodTemplate`、`PodWarmPool`、`SandboxWebhook` 四类 CRD、RBAC 权限、工作负载命名空间、Control Plane Gateway、Kubernetes Controller 以及可选的无特权 BuildKit 模板构建流水线。
 
 由 `deploy/helm/cubepod/values.yaml` 自动生成的完整字段说明，请参阅 [Helm Values 参考](/zh/reference/helm-values/)与 [Kubernetes CRD 参考](/zh/reference/crds/)。
 
@@ -19,7 +19,7 @@ description: 使用 Helm Chart 在 Kubernetes 集群中部署 CubePod Operator�
 
 ```bash
 helm install cubepod oci://ghcr.io/cubeplexai/charts/cubepod \
-  --version 0.8.4 \
+  --version 0.8.7 \
   --namespace cubepod-system \
   --create-namespace
 ```
@@ -92,7 +92,7 @@ gateway:
 runtime:
   runtimeClassName: kata-qemu
   defaultTemplate: cubeplex-ubuntu24-desktop
-  poddInjectorImage: ghcr.io/cubeplexai/cubepod-podd:v0.8.4
+  poddInjectorImage: ghcr.io/cubeplexai/cubepod-podd:v0.8.7
   defaultSandboxImage: ghcr.io/cubeplexai/cubeplex-sandbox:v0.4.0
 
 storage:
@@ -110,7 +110,7 @@ egress:
   image:
     registry: "ghcr.io"
     repository: "cubeplexai/cubepod-egress"
-    tag: "v0.8.4"
+    tag: "v0.8.7"
   port: 18080
   exchangeUrl: "https://cubeplex-backend.cubeplex.svc:8443/api/v1/internal/egress/exchange"
 ```
@@ -126,7 +126,7 @@ helm upgrade --install cubepod ./deploy/helm/cubepod \
 
 ### 关键运行时与存储默认配置
 
-- **运行时注入（`runtime.poddInjectorImage`、`runtime.poddInjectionMode`、`runtime.poddHostPath`）**：默认为 `ghcr.io/cubeplexai/cubepod-podd:v0.8.4` 与 `runtime.poddInjectionMode: initContainer`，每个沙箱 Pod 通过 `initContainer` 将 `podd-init` 与 `podd` 拷贝至共享 `emptyDir`（`/opt/cubepod/bin`），保持基础业务镜像纯净。*v0.8.2 新增*：设置 `runtime.poddInjectionMode: hostPath` 可部署 `cubepod-podd-agent` DaemonSet，并将宿主机 `runtime.poddHostPath`（默认 `/var/lib/cubepod/bin/active`）以只读方式挂载到 `/opt/cubepod/bin`，彻底消除每个 Pod 的 `initContainer` 启动开销（当 `PodTemplate` 显式覆盖自定义 `poddImage` 时自动回退为 `initContainer` 模式）。
+- **运行时注入（`runtime.poddInjectorImage`、`runtime.poddInjectionMode`、`runtime.poddHostPath`）**：默认为 `ghcr.io/cubeplexai/cubepod-podd:v0.8.7` 与 `runtime.poddInjectionMode: initContainer`，每个沙箱 Pod 通过 `initContainer` 将 `podd-init` 与 `podd` 拷贝至共享 `emptyDir`（`/opt/cubepod/bin`），保持基础业务镜像纯净。*v0.8.2 新增*：设置 `runtime.poddInjectionMode: hostPath` 可部署 `cubepod-podd-agent` DaemonSet，并将宿主机 `runtime.poddHostPath`（默认 `/var/lib/cubepod/bin/active`）以只读方式挂载到 `/opt/cubepod/bin`，彻底消除每个 Pod 的 `initContainer` 启动开销（当 `PodTemplate` 显式覆盖自定义 `poddImage` 时自动回退为 `initContainer` 模式）。
 - **私有仓库凭证（`global.imagePullSecrets`、`runtime.templatePullSecret`）**：自 `v0.5.2` 起支持，统一为控制面 Pod（`controller`、`gateway`、`buildkit`）与工作负载沙箱 Pod 注入镜像拉取凭证（即使关闭 `templateBuild.enabled` 也生效）。
 - **Egress CA 与状态持久化（`egress.caSecretName`、`gateway.persistence`）**：自 `v0.5.2` 起支持。*vNEXT 变更*：`egress.caSecretName`（默认 `cubepod-egress-ca`）现在表示通过 Kubernetes API **持久化 egress 根 CA** 的 Secret：Secret 已存在则加载其 CA，否则由 Gateway 生成并一次性写入，因此所有副本与重启都收敛到同一个 CA，无需运维自行签发证书。用户自建的 `ca.crt`/`ca.key` Secret 保持兼容。`gateway.persistence` 可为 Gateway 持久化 `stateDir`（`CUBEPOD_STATE`）以保存模板目录、E2B Secrets 与生命周期事件/Webhook 状态。
 - **流量记录器证书（`egress.recorder.serverHosts`）**（*vNEXT 新增*）：逗号分隔的 DNS 名称，Gateway 基于根 egress CA 为其签发服务端证书并写入 `<egress.caSecretName>-recorder`（`ca.crt`、`tls.crt`、`tls.key`）。将该 Secret 挂载到 recorder，recorder 需信任 `ca.crt` 以校验客户端证书。egress sidecar 使用自身的 sandbox 证书（同一 CA，CN = sandbox ID）进行认证，因此 `egress.auditRecorderSecret` 为可选，仅在需要独立客户端身份时使用。

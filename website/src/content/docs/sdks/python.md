@@ -5,7 +5,7 @@ description: Async-first and synchronous Python client (cubepod) for persistent 
 
 The official CubePod Python SDK (`cubepod`) provides both **async-first** (`AsyncCubePod`) and **synchronous** (`CubePod` / `SyncCubePod`) clients over the CubePod Control and Data Plane HTTP APIs.
 
-- **Package**: `cubepod` (`0.8.4`, Apache-2.0)
+- **Package**: `cubepod` (`0.8.7`, Apache-2.0)
 - **Python**: `>= 3.11` with inline `py.typed` type annotations
 - **Runtime dependency**: `httpx >= 0.27.0`
 
@@ -91,7 +91,8 @@ await client.pause(box.sandbox_id)
 await client.connect(box.sandbox_id)
 
 # Wipe RootFS Upper changes (e.g., broken apt/pip state) while preserving /workspace
-await client.reset_rootfs(box.sandbox_id)
+# Pass refresh_image=True (Added in v0.8.6) to also upgrade to the latest template image
+await client.reset_rootfs(box.sandbox_id, refresh_image=False)
 
 # Create a ~1s Copy-on-Write clone of both RootFS and Workspace volumes
 child = await client.fork(
